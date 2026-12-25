@@ -6,7 +6,7 @@ on:
       release_tag:
         description: "GitHub Release tag to create or update"
         required: false
-        default: "v1.4.0"
+        default: "v1.5.0"
         type: string
 
 permissions:
@@ -21,7 +21,7 @@ jobs:
   build-and-release:
     name: Build SQLite PYQ Packs & Publish Release
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
 
     steps:
       - name: Checkout repository
@@ -34,7 +34,7 @@ jobs:
           cache: "pip"
           cache-dependency-path: requirements.txt
 
-      - name: Install dependencies (CPU PyTorch)
+      - name: Install dependencies (CPU PyTorch + RapidOCR)
         run: |
           python -m pip install --upgrade pip
           pip install torch==2.6.0 --index-url https://download.pytorch.org/whl/cpu
@@ -42,7 +42,7 @@ jobs:
 
       - name: Build SQLite PYQ databases and manifest.json
         env:
-          RELEASE_VERSION: ${{ github.event.inputs.release_tag || 'v1.4.0' }}
+          RELEASE_VERSION: ${{ github.event.inputs.release_tag || 'v1.5.0' }}
         run: python builder.py
 
       - name: Verify generated release artifacts
@@ -53,7 +53,7 @@ jobs:
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.event.inputs.release_tag || 'v1.4.0' }}
+          TAG: ${{ github.event.inputs.release_tag || 'v1.5.0' }}
         run: |
           ASSETS=(
             cbse_10.db.zip
@@ -70,6 +70,6 @@ jobs:
             echo "Creating release $TAG and uploading assets..."
             gh release create "$TAG" "${ASSETS[@]}" \
               --title "Fokused PYQ Databases ($TAG)" \
-              --notes "Automated offline SQLite PYQ databases (CBSE Class 10, CBSE Class 12, JEE Main, NEET UG) with semantic concept clustering (BAAI/bge-small-en-v1.5, cosine > 0.82), WebP diagram assets, and repetition analytics." \
+              --notes "Full-scale offline SQLite PYQ databases (CBSE Class 10, CBSE Class 12, JEE Main, NEET UG) with semantic concept clustering (BAAI/bge-small-en-v1.5, cosine > 0.82, batch_size=128), RapidOCR text recovery for image-only NEET/scanned PDF questions, CBSE 2015-2026 Main/Compartment/SQP/Marking Schemes, WebP diagrams, and repetition analytics." \
               --latest
           fi

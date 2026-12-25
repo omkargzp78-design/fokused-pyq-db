@@ -61,13 +61,13 @@ from urllib3.util.retry import Retry
 
 REPO_OWNER = "omkargzp78-design"
 REPO_NAME = "fokused-pyq-db"
-VERSION = os.environ.get("RELEASE_VERSION", "v1.4.0").strip() or "v1.4.0"
+VERSION = os.environ.get("RELEASE_VERSION", "v1.5.0").strip() or "v1.5.0"
 RELEASE_BASE_URL = f"https://github.com/{REPO_OWNER}/{REPO_NAME}/releases/download/{VERSION}"
 
 SCHEMA_VERSION = 1
 EMBEDDING_MODEL = "BAAI/bge-small-en-v1.5"
 SIMILARITY_THRESHOLD = 0.82
-EMBED_BATCH_SIZE = 64
+EMBED_BATCH_SIZE = 128
 SIM_CHUNK_SIZE = 512
 
 WEBP_QUALITY = 76
@@ -104,26 +104,53 @@ PACK_META: dict[str, dict[str, str]] = {
 USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 "
-    "FokusedPYQBuilder/1.4"
+    "FokusedPYQBuilder/1.5"
 )
 
-# Official CBSE Academic SQP & Marking Scheme archive pages
+# Official CBSE Academic SQP & Marking Scheme archive pages (2015–2026)
+CBSE_SQP_INDEX_URL = "https://cbseacademic.nic.in/sqp_class.html"
+CBSE_BOARD_QP_URL = "https://www.cbse.gov.in/cbsenew/question-paper.html"
+CBSE_BOARD_MS_URL = "https://www.cbse.gov.in/cbsenew/marking-scheme.html"
+
 CBSE_SQP_PAGES: dict[str, list[tuple[int, str]]] = {
     "cbse_10": [
         (2026, "https://cbseacademic.nic.in/SQP_CLASSX_2025-26.html"),
         (2025, "https://cbseacademic.nic.in/SQP_CLASSX_2024-25.html"),
         (2024, "https://cbseacademic.nic.in/SQP_CLASSX_2023-24.html"),
         (2023, "https://cbseacademic.nic.in/SQP_CLASSX_2022-23.html"),
+        (2022, "https://cbseacademic.nic.in/SQP_CLASSX_2021-22.html"),
+        (2022, "https://cbseacademic.nic.in/SQP_CLASSX_2021-22_Term1.html"),
+        (2022, "https://cbseacademic.nic.in/SQP_CLASSX_2021-22_Term2.html"),
+        (2021, "https://cbseacademic.nic.in/SQP_CLASSX_2020-21.html"),
+        (2020, "https://cbseacademic.nic.in/SQP_CLASSX_2019-20.html"),
+        (2019, "https://cbseacademic.nic.in/SQP_CLASSX_2018-19.html"),
+        (2018, "https://cbseacademic.nic.in/SQP_CLASSX_2017-18.html"),
+        (2017, "https://cbseacademic.nic.in/SQP_CLASSX_2016-17.html"),
+        (2016, "https://cbseacademic.nic.in/SQP_CLASSX_2015-16.html"),
+        (2015, "https://cbseacademic.nic.in/SQP_CLASSX_2014-15.html"),
     ],
     "cbse_12": [
         (2026, "https://cbseacademic.nic.in/SQP_CLASSXII_2025-26.html"),
         (2025, "https://cbseacademic.nic.in/SQP_CLASSXII_2024-25.html"),
         (2024, "https://cbseacademic.nic.in/SQP_CLASSXII_2023-24.html"),
         (2023, "https://cbseacademic.nic.in/SQP_CLASSXII_2022-23.html"),
+        (2022, "https://cbseacademic.nic.in/SQP_CLASSXII_2021-22.html"),
+        (2022, "https://cbseacademic.nic.in/SQP_CLASSXII_2021-22_Term1.html"),
+        (2022, "https://cbseacademic.nic.in/SQP_CLASSXII_2021-22_Term2.html"),
+        (2021, "https://cbseacademic.nic.in/SQP_CLASSXII_2020-21.html"),
+        (2020, "https://cbseacademic.nic.in/SQP_CLASSXII_2019-20.html"),
+        (2019, "https://cbseacademic.nic.in/SQP_CLASSXII_2018-19.html"),
+        (2018, "https://cbseacademic.nic.in/SQP_CLASSXII_2017-18.html"),
+        (2017, "https://cbseacademic.nic.in/SQP_CLASSXII_2016-17.html"),
+        (2016, "https://cbseacademic.nic.in/SQP_CLASSXII_2015-16.html"),
+        (2015, "https://cbseacademic.nic.in/SQP_CLASSXII_2014-15.html"),
     ],
 }
 
-# Limit CBSE PDF scraping to core subjects (normalized lowercase substrings)
+CBSE_MIN_YEAR = 2015
+CBSE_MAX_YEAR = 2026
+
+# Core subjects (normalized lowercase substrings)
 CBSE_ALLOWED_SUBJECTS = {
     "science": "Science",
     "mathematics (standard)": "Mathematics",
@@ -132,6 +159,7 @@ CBSE_ALLOWED_SUBJECTS = {
     "mathematics basic": "Mathematics Basic",
     "mathematics": "Mathematics",
     "maths": "Mathematics",
+    "math": "Mathematics",
     "physics": "Physics",
     "chemistry": "Chemistry",
     "biology": "Biology",
@@ -144,8 +172,7 @@ CBSE_ALLOWED_SUBJECTS = {
     "business studies": "Business Studies",
 }
 
-MAX_PDFS_PER_EXAM = int(os.environ.get("MAX_PDFS_PER_EXAM", "24"))
-MAX_NTA_PDFS_PER_EXAM = int(os.environ.get("MAX_NTA_PDFS_PER_EXAM", "10"))
+# All artificial row/PDF/question caps removed for v1.5.0 full build.
 
 # Unicode-to-LaTeX replacement table for PDF math extraction
 MATH_SYMBOL_MAP = {
@@ -409,17 +436,92 @@ def parse_solution_steps(question_id: str, solution_text: str, total_marks: int 
     parts = [p.strip() for p in parts if p and len(p.strip()) >= 8]
     if not parts:
         parts = [text]
-    parts = parts[:12]
     per_step = round(total_marks / len(parts), 2) if total_marks > 0 else 0.0
     return [
         MarkingStep(
             question_id=question_id,
             step_number=idx + 1,
-            step_text=chunk[:2000],
+            step_text=chunk,
             marks_allocated=per_step,
         )
         for idx, chunk in enumerate(parts)
     ]
+
+
+# ---------------------------------------------------------------------------
+# Lightweight CPU OCR (RapidOCR / ONNX Runtime)
+# ---------------------------------------------------------------------------
+
+_OCR_ENGINE: Any = None
+_OCR_TRIED = False
+
+
+def get_ocr_engine() -> Any:
+    """Lazy-init RapidOCR on CPU so image-only NEET / scanned PDF questions get text."""
+    global _OCR_ENGINE, _OCR_TRIED
+    if _OCR_TRIED:
+        return _OCR_ENGINE
+    _OCR_TRIED = True
+    try:
+        from rapidocr_onnxruntime import RapidOCR
+        _OCR_ENGINE = RapidOCR()
+        log.info("Initialized RapidOCR (ONNX Runtime CPU) for image-only question recovery")
+    except Exception as exc:
+        log.warning("RapidOCR unavailable (%s) — continuing without OCR fallback", exc)
+        _OCR_ENGINE = None
+    return _OCR_ENGINE
+
+
+def run_ocr_on_image(img: Image.Image) -> str:
+    """Extract readable text from a PIL image using RapidOCR CPU inference."""
+    engine = get_ocr_engine()
+    if engine is None:
+        return ""
+    try:
+        rgb = img.convert("RGB") if img.mode != "RGB" else img
+        if max(rgb.width, rgb.height) > 1600:
+            rgb = rgb.copy()
+            rgb.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
+        arr = np.asarray(rgb)
+        result, _ = engine(arr)
+        if not result:
+            return ""
+        lines: list[str] = []
+        for entry in result:
+            if isinstance(entry, (list, tuple)) and len(entry) >= 2:
+                txt = str(entry[1]).strip()
+                conf = float(entry[2]) if len(entry) >= 3 and entry[2] is not None else 1.0
+                if txt and conf >= 0.45:
+                    lines.append(txt)
+        return normalize_latex("\n".join(lines))
+    except Exception as exc:
+        log.debug("OCR failed on image: %s", exc)
+        return ""
+
+
+def parse_mcq_from_ocr(text: str) -> tuple[str, dict[str, str]]:
+    """Best-effort split of OCR text into question stem and (A)/(B)/(C)/(D) options."""
+    opt_re = re.compile(
+        r"(?:^|\n|\s)\(?\s*([A-Da-d1-4])\s*[\).:]\s+(.*?)(?=(?:(?:\n|\s)\(?\s*[A-Da-d1-4]\s*[\).:]\s+)|$)",
+        flags=re.S,
+    )
+    matches = list(opt_re.finditer(text))
+    if len(matches) < 3:
+        return text, {}
+    num_map = {"1": "A", "2": "B", "3": "C", "4": "D"}
+    labels = {num_map.get(m.group(1).upper(), m.group(1).upper()) for m in matches}
+    if not {"A", "B", "C"}.issubset(labels):
+        return text, {}
+    stem = text[:matches[0].start()].strip()
+    if len(stem) < 12:
+        return text, {}
+    opts: dict[str, str] = {}
+    for m in matches:
+        lbl = num_map.get(m.group(1).upper(), m.group(1).upper())
+        val = clean_whitespace(m.group(2))
+        if lbl in {"A", "B", "C", "D"} and val:
+            opts[lbl] = val
+    return stem, opts
 
 
 def save_image_as_webp(img: Image.Image, dest_path: Path) -> bool:
@@ -778,8 +880,113 @@ def load_samkarya_questions() -> list[QuestionRecord]:
 
 
 # ---------------------------------------------------------------------------
-# Source 3: Hugging Face Reja1/jee-neet-benchmark
+# Source 3: Hugging Face Reja1/jee-neet-benchmark (+ RapidOCR text recovery)
+#           & Kshitij-PES/NEET_Dataset (full open NEET PYQs)
 # ---------------------------------------------------------------------------
+
+def load_hf_neet_dataset() -> list[QuestionRecord]:
+    """Ingest all available NEET UG PYQs from Kshitij-PES/NEET_Dataset on Hugging Face."""
+    try:
+        from datasets import load_dataset
+    except Exception as exc:
+        log.warning("datasets library unavailable for NEET dataset: %s", exc)
+        return []
+
+    log.info("Loading Hugging Face dataset Kshitij-PES/NEET_Dataset ...")
+    try:
+        ds_dict = load_dataset("Kshitij-PES/NEET_Dataset")
+    except Exception as exc:
+        log.warning("Failed loading Kshitij-PES/NEET_Dataset: %s", exc)
+        return []
+
+    records: list[QuestionRecord] = []
+    for split_name, ds in ds_dict.items():
+        for row in ds:
+            if not isinstance(row, dict):
+                continue
+            qtext = normalize_latex(row.get("question") or "")
+            statements = row.get("statements")
+            if isinstance(statements, list) and statements:
+                stmt_txt = "\n".join(clean_whitespace(str(s)) for s in statements if str(s).strip())
+                if stmt_txt and stmt_txt not in qtext:
+                    qtext = f"{qtext}\n{stmt_txt}".strip()
+            if len(qtext) < 12:
+                continue
+
+            opts = parse_options(row.get("options"))
+            ans_raw = row.get("correct_answer_key") or row.get("correct_answer") or ""
+            ans_str = str(ans_raw).strip().upper() if isinstance(ans_raw, str) else json.dumps(ans_raw, ensure_ascii=False)
+            subject = normalize_subject(str(row.get("subject") or ""), "neet_ug")
+            chapter = normalize_chapter(str(row.get("topic") or row.get("chapter") or "General"))
+            year = extract_year(row.get("year") or row.get("question_id") or row.get("entry_id"), fallback=0)
+            raw_id = row.get("question_id") or row.get("entry_id") or ""
+            qid = stable_id("hf_neet", raw_id, year, qtext)
+
+            explanation = str(row.get("brief_explanation") or row.get("output") or "").strip()
+            marking_steps = parse_solution_steps(qid, explanation, 4) if explanation else []
+
+            records.append(
+                QuestionRecord(
+                    id=qid,
+                    exam="neet_ug",
+                    subject=subject,
+                    chapter=chapter,
+                    question_text=qtext,
+                    image_url="",
+                    options_json=json.dumps(opts, ensure_ascii=False) if opts else "",
+                    correct_answer=ans_str,
+                    year=year,
+                    marks=4,
+                    qtype="MCQ" if opts else str(row.get("type") or "SUBJECTIVE").upper(),
+                    marking_steps=marking_steps,
+                )
+            )
+
+    log.info("Source [HuggingFace Kshitij-PES/NEET_Dataset] -> %d NEET UG questions", len(records))
+    return records
+
+
+def _infer_chapter_from_text(text: str, subject: str, fallback: str) -> str:
+    """Lightweight keyword-based chapter classifier when an OCR-recovered question lacks metadata."""
+    low = text.lower()
+    chapter_keywords: dict[str, list[tuple[str, tuple[str, ...]]]] = {
+        "Physics": [
+            ("Electrostatics", ("coulomb", "gauss", "electric dipole", "electric field", "capacit", "potential energy of charge")),
+            ("Current Electricity", ("kirchhoff", "wheatstone", "meter bridge", "ohm's law", "drift velocity", "resistivity", "potentiometer", "resistor")),
+            ("Magnetism & EMI", ("lorentz", "biot-savart", "ampere", "magnetic field", "faraday", "lenz", "inductance", "solenoid", "galvanometer")),
+            ("Optics", ("snell", "refraction", "diffraction", "interference", "young's double", "convex lens", "concave mirror", "focal length", "prism")),
+            ("Modern Physics", ("photoelectric", "de broglie", "bohr", "half-life", "radioactive", "binding energy", "nuclear", "diode", "transistor", "logic gate")),
+            ("Thermodynamics", ("carnot", "adiabatic", "isothermal", "entropy", "internal energy", "specific heat", "ideal gas")),
+            ("Mechanics", ("projectile", "friction", "newton", "torque", "moment of inertia", "angular momentum", "kepler", "gravitation", "pendulum", "bernoulli")),
+            ("Waves & SHM", ("harmonic motion", "standing wave", "doppler", "beat frequency", "amplitude", "frequency", "wavelength")),
+        ],
+        "Chemistry": [
+            ("Chemical Bonding", ("hybridization", "vsepr", "molecular orbital", "dipole moment", "bond order", "hydrogen bond")),
+            ("Equilibrium", ("le chatelier", "buffer", "ph ", "solubility product", "ksp", "equilibrium constant")),
+            ("Thermodynamics", ("enthalpy", "gibbs", "hess's law", "entropy", "spontaneous", "calorimetr")),
+            ("Electrochemistry", ("nernst", "faraday", "conductance", "emf", "galvanic", "electrolysis", "kohlrausch")),
+            ("Chemical Kinetics", ("rate constant", "first order", "activation energy", "arrhenius", "half-life", "molecularity")),
+            ("Organic Chemistry", ("sn1", "sn2", "markovnikov", "aldol", "cannizzaro", "grignard", "benzene", "isomer", "iupac", "electrophilic", "nucleophilic")),
+            ("Coordination Compounds", ("ligand", "cft", "crystal field", "chelate", "coordination number", "werner", "isomerism")),
+            ("Periodic & p/d-Block", ("electronegativity", "ionization enthalpy", "lanthanoid", "oxidation state", "actinoid", "halogens")),
+            ("Solutions", ("raoult", "molarity", "molality", "osmotic pressure", "colligative", "van't hoff", "boiling point elevation")),
+        ],
+        "Biology": [
+            ("Cell Biology", ("mitochondria", "ribosome", "golgi", "endoplasmic", "mitosis", "meiosis", "chromosome", "prokaryot", "eukaryot")),
+            ("Genetics & Molecular Basis", ("mendel", "allele", "transcription", "translation", "replication", "codon", "dna", "rna", "operon", "pcr")),
+            ("Human Physiology", ("nephron", "cardiac", "alveoli", "hormone", "insulin", "synapse", "sarcomere", "hemoglobin", "digestion", "endocrine")),
+            ("Plant Physiology", ("photosynthesis", "calvin cycle", "krebs", "glycolysis", "xylem", "phloem", "auxin", "gibberellin", "transpiration", "stomat")),
+            ("Ecology & Environment", ("ecosystem", "trophic", "biodiversity", "biomass", "ecological succession", "pollination", "mutualism", "commensalism")),
+            ("Reproduction", ("gametogen", "placenta", "embryo", "pollination", "endosperm", "menstrual", "ovulation", "spermatogen")),
+            ("Biotechnology", ("plasmid", "restriction enzyme", "pcr", "gel electrophoresis", "bt toxin", "recombinant", "agrobacterium", "vector")),
+            ("Biological Classification & Diversity", ("bryophyte", "pteridophyte", "angiosperm", "gymnosperm", "arthropod", "mollusc", "chordat", "fungus", "protista")),
+        ],
+    }
+    for chapter_name, keywords in chapter_keywords.get(subject, []):
+        if any(kw in low for kw in keywords):
+            return chapter_name
+    return fallback
+
 
 def load_hf_jee_neet_benchmark() -> list[QuestionRecord]:
     try:
@@ -788,7 +995,7 @@ def load_hf_jee_neet_benchmark() -> list[QuestionRecord]:
         log.warning("datasets library unavailable: %s", exc)
         return []
 
-    log.info("Loading Hugging Face dataset Reja1/jee-neet-benchmark ...")
+    log.info("Loading Hugging Face dataset Reja1/jee-neet-benchmark (with RapidOCR text recovery) ...")
     try:
         ds_dict = load_dataset("Reja1/jee-neet-benchmark")
     except Exception as exc:
@@ -797,6 +1004,7 @@ def load_hf_jee_neet_benchmark() -> list[QuestionRecord]:
 
     records: list[QuestionRecord] = []
     img_count = 0
+    ocr_success = 0
 
     for split_name, ds in ds_dict.items():
         for row in ds:
@@ -804,7 +1012,6 @@ def load_hf_jee_neet_benchmark() -> list[QuestionRecord]:
             if "NEET" in exam_name:
                 exam = "neet_ug"
             elif "JEE" in exam_name:
-                # Benchmark contains JEE Advanced; store in jee_main pack tagged clearly in type
                 exam = "jee_main"
             else:
                 continue
@@ -830,29 +1037,39 @@ def load_hf_jee_neet_benchmark() -> list[QuestionRecord]:
             qid = stable_id("hf_reja1", exam, raw_qid or paper_id, year, subject)
 
             image_rel = ""
+            ocr_text = ""
             img_obj = row.get("image")
             if img_obj is not None and isinstance(img_obj, Image.Image):
                 out_path = MEDIA_DIR / exam / f"{qid}.webp"
                 if save_image_as_webp(img_obj, out_path):
                     image_rel = f"images/{qid}.webp"
                     img_count += 1
+                extracted = run_ocr_on_image(img_obj)
+                if extracted and len(extracted) >= 15:
+                    ocr_text = extracted
+                    ocr_success += 1
 
-            # Visual benchmark questions have image content; include descriptive text for search & clustering
-            prompt_text = (
-                f"[{exam_name.replace('_', ' ')} {year or ''}] {subject} — "
-                f"Paper {paper_id}, Question {raw_qid} ({qtype.replace('_', ' ')}). "
-                f"See attached diagram image."
-            ).strip()
+            opts: dict[str, str] = {}
+            if ocr_text:
+                prompt_text, opts = parse_mcq_from_ocr(ocr_text)
+                chapter = _infer_chapter_from_text(ocr_text, subject, f"{subject} ({paper_id})" if paper_id else subject)
+            else:
+                prompt_text = (
+                    f"[{exam_name.replace('_', ' ')} {year or ''}] {subject} — "
+                    f"Paper {paper_id}, Question {raw_qid} ({qtype.replace('_', ' ')}). "
+                    f"See attached diagram image."
+                ).strip()
+                chapter = normalize_chapter(f"{subject} ({paper_id})" if paper_id else subject)
 
             records.append(
                 QuestionRecord(
                     id=qid,
                     exam=exam,
                     subject=subject,
-                    chapter=normalize_chapter(f"{subject} ({paper_id})" if paper_id else subject),
+                    chapter=normalize_chapter(chapter),
                     question_text=clean_whitespace(prompt_text),
                     image_url=image_rel,
-                    options_json="",
+                    options_json=json.dumps(opts, ensure_ascii=False) if opts else "",
                     correct_answer=correct_answer,
                     year=year,
                     marks=4,
@@ -861,9 +1078,10 @@ def load_hf_jee_neet_benchmark() -> list[QuestionRecord]:
             )
 
     log.info(
-        "Source [HuggingFace Reja1/jee-neet-benchmark] -> %d questions (%d WebP images)",
+        "Source [HuggingFace Reja1/jee-neet-benchmark] -> %d questions (%d WebP images, %d OCR-recovered)",
         len(records),
         img_count,
+        ocr_success,
     )
     return records
 
@@ -904,10 +1122,11 @@ def extract_pdf_questions_and_media(
     subject: str,
     year: int,
     is_marking_scheme: bool = False,
+    paper_kind: str = "SQP",
 ) -> tuple[list[QuestionRecord], dict[int, list[MarkingStep]]]:
     """
-    Extract text (with inline LaTeX normalization) and compressed WebP diagrams
-    from an official PDF using PyMuPDF.
+    Extract text (with inline LaTeX normalization + RapidOCR fallback for scanned
+    image-only pages) and compressed WebP diagrams from an official PDF using PyMuPDF.
     """
     questions: list[QuestionRecord] = []
     ms_by_qnum: dict[int, list[MarkingStep]] = {}
@@ -922,7 +1141,18 @@ def extract_pdf_questions_and_media(
 
     try:
         for page_idx, page in enumerate(doc):
-            page_text = page.get_text("text") or ""
+            page_text = (page.get_text("text") or "").strip()
+
+            if len(page_text) < 40 and page.get_images(full=False):
+                try:
+                    pix = page.get_pixmap(dpi=150, colorspace=fitz.csRGB)
+                    with Image.open(io.BytesIO(pix.tobytes("png"))) as scan_img:
+                        ocr_txt = run_ocr_on_image(scan_img)
+                        if len(ocr_txt) > len(page_text):
+                            page_text = ocr_txt
+                except Exception:
+                    pass
+
             full_pages.append((page_idx, page_text))
 
             if is_marking_scheme:
@@ -1023,16 +1253,20 @@ def extract_pdf_questions_and_media(
                 img_rel = page_images[p_idx].pop(0)
                 break
 
-        qid = stable_id(f"{exam}_pdf", pdf_path.stem, year, qnum, block[:100])
+        qid = stable_id(f"{exam}_pdf", pdf_path.stem, year, qnum, block)
         qtype = "MCQ" if opts else ("SA" if marks <= 3 else "LA")
+        if paper_kind and paper_kind != "SQP":
+            qtype = f"{paper_kind}_{qtype}"
+
+        chapter = _infer_chapter_from_text(block, subject, subject)
 
         questions.append(
             QuestionRecord(
                 id=qid,
                 exam=exam,
                 subject=subject,
-                chapter=subject,  # Official SQPs span full syllabus; clustered per subject
-                question_text=block[:3000],
+                chapter=chapter,
+                question_text=block,
                 image_url=img_rel,
                 options_json=json.dumps(opts, ensure_ascii=False) if opts else "",
                 correct_answer="",
@@ -1053,19 +1287,199 @@ def _match_cbse_subject(raw_label: str) -> str | None:
     return None
 
 
+def _detect_cbse_exam(text: str) -> str | None:
+    low = text.lower()
+    if any(k in low for k in ("class xii", "class-xii", "class 12", "xii_", "xii-", "/xii", "12th", "senior school")):
+        return "cbse_12"
+    if any(k in low for k in ("class x", "class-x", "class 10", "x_", "x-", "/x", "10th", "secondary")):
+        return "cbse_10"
+    return None
+
+
+def _download_archive_pdfs(session: requests.Session, url: str, dest_dir: Path) -> list[Path]:
+    """Download a PDF or extract all PDFs inside a CBSE .zip archive."""
+    low = url.lower()
+    fname = Path(urlparse(url).path).name or "archive.bin"
+    if low.endswith(".pdf"):
+        p = download_pdf(session, url, dest_dir / fname)
+        return [p] if p else []
+    if low.endswith(".zip"):
+        zip_path = dest_dir / fname
+        if not (zip_path.exists() and zip_path.stat().st_size > 1024):
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                with session.get(url, timeout=60, stream=True) as resp:
+                    if resp.status_code != 200:
+                        return []
+                    with zip_path.open("wb") as f:
+                        for chunk in resp.iter_content(chunk_size=65536):
+                            if chunk:
+                                f.write(chunk)
+            except Exception as exc:
+                log.debug("ZIP download failed (%s): %s", url, exc)
+                zip_path.unlink(missing_ok=True)
+                return []
+        out_pdfs: list[Path] = []
+        extract_dir = dest_dir / zip_path.stem
+        try:
+            with zipfile.ZipFile(zip_path, "r") as zf:
+                for member in zf.namelist():
+                    if not member.lower().endswith(".pdf"):
+                        continue
+                    safe_name = Path(member).name
+                    if not safe_name:
+                        continue
+                    target = extract_dir / safe_name
+                    if not target.exists():
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        with zf.open(member) as src, target.open("wb") as dst:
+                            shutil.copyfileobj(src, dst)
+                    if target.stat().st_size >= 2048:
+                        out_pdfs.append(target)
+        except Exception as exc:
+            log.debug("ZIP extract failed (%s): %s", zip_path.name, exc)
+        return out_pdfs
+    return []
+
+
+def _discover_cbse_sqp_pages(session: requests.Session) -> dict[str, list[tuple[int, str]]]:
+    """Combine static 2015–2026 list with any extra year links discovered on sqp_class.html."""
+    discovered: dict[str, dict[str, int]] = {"cbse_10": {}, "cbse_12": {}}
+    for exam, items in CBSE_SQP_PAGES.items():
+        for yr, url in items:
+            discovered[exam][url] = yr
+
+    try:
+        resp = session.get(CBSE_SQP_INDEX_URL, timeout=30)
+        if resp.status_code == 200:
+            soup = BeautifulSoup(resp.text, "lxml")
+            for a_tag in soup.find_all("a", href=True):
+                href = urljoin(CBSE_SQP_INDEX_URL, a_tag["href"].strip())
+                label = f"{a_tag.get_text(' ', strip=True)} {href}"
+                if "sqp_class" not in href.lower() or href.lower() == CBSE_SQP_INDEX_URL.lower():
+                    continue
+                yr = extract_year(label, 0)
+                if yr and not (CBSE_MIN_YEAR <= yr <= CBSE_MAX_YEAR):
+                    continue
+                if "classxii" in href.lower() or "class xii" in label.lower():
+                    discovered["cbse_12"][href] = yr or 0
+                elif "classx" in href.lower() or "class x" in label.lower():
+                    discovered["cbse_10"][href] = yr or 0
+    except Exception as exc:
+        log.warning("Could not fetch CBSE SQP master index %s: %s", CBSE_SQP_INDEX_URL, exc)
+
+    return {
+        exam: sorted([(yr, u) for u, yr in urls.items()], key=lambda t: t[0], reverse=True)
+        for exam, urls in discovered.items()
+    }
+
+
+def _scrape_cbse_board_archive(session: requests.Session) -> tuple[list[QuestionRecord], dict[tuple[str, str, int, str], dict[int, list[MarkingStep]]]]:
+    """
+    Scrape Main & Compartment board question papers and official marking schemes
+    from cbse.gov.in (2015–2026). Handles both PDF links and ZIP archives.
+    """
+    records: list[QuestionRecord] = []
+    ms_index: dict[tuple[str, str, int, str], dict[int, list[MarkingStep]]] = {}
+
+    try:
+        log.info("Scanning CBSE Board Marking Schemes archive: %s", CBSE_BOARD_MS_URL)
+        resp = session.get(CBSE_BOARD_MS_URL, timeout=30)
+        if resp.status_code == 200:
+            soup = BeautifulSoup(resp.text, "lxml")
+            for a_tag in soup.find_all("a", href=True):
+                href = urljoin(CBSE_BOARD_MS_URL, a_tag["href"].strip())
+                if not (href.lower().endswith(".pdf") or href.lower().endswith(".zip")):
+                    continue
+                row_text = a_tag.find_parent("tr").get_text(" ", strip=True) if a_tag.find_parent("tr") else ""
+                heading_ctx = ""
+                prev_h = a_tag.find_previous(["h1", "h2", "h3", "h4", "strong"])
+                if prev_h:
+                    heading_ctx = prev_h.get_text(" ", strip=True)
+                ctx = f"{heading_ctx} {row_text} {a_tag.get_text(' ', strip=True)} {href}"
+                year = extract_year(ctx, 0)
+                if not (CBSE_MIN_YEAR <= year <= CBSE_MAX_YEAR):
+                    continue
+                exam = _detect_cbse_exam(ctx)
+                subject = _match_cbse_subject(ctx)
+                if not exam or not subject:
+                    continue
+                kind = "COMP" if any(k in ctx.lower() for k in ("compt", "compartment", "supplementary")) else "MAIN"
+                pdfs = _download_archive_pdfs(session, href, PDF_DIR / f"{exam}_board_ms_{year}_{kind.lower()}")
+                for pdf_path in pdfs:
+                    _, ms_map = extract_pdf_questions_and_media(
+                        pdf_path, exam, subject, year, is_marking_scheme=True, paper_kind=kind
+                    )
+                    if ms_map:
+                        ms_index[(exam, subject, year, kind)] = ms_map
+    except Exception as exc:
+        log.warning("CBSE Board Marking Scheme scan failed: %s", exc)
+
+    seen_urls: set[str] = set()
+    try:
+        log.info("Scanning CBSE Board Question Papers archive (Main & Compartment 2015-2026): %s", CBSE_BOARD_QP_URL)
+        resp = session.get(CBSE_BOARD_QP_URL, timeout=30)
+        if resp.status_code == 200:
+            soup = BeautifulSoup(resp.text, "lxml")
+            for a_tag in soup.find_all("a", href=True):
+                href = urljoin(CBSE_BOARD_QP_URL, a_tag["href"].strip())
+                if href in seen_urls:
+                    continue
+                if not (href.lower().endswith(".pdf") or href.lower().endswith(".zip")):
+                    continue
+                row_text = a_tag.find_parent("tr").get_text(" ", strip=True) if a_tag.find_parent("tr") else ""
+                heading_ctx = ""
+                prev_h = a_tag.find_previous(["h1", "h2", "h3", "h4", "strong"])
+                if prev_h:
+                    heading_ctx = prev_h.get_text(" ", strip=True)
+                ctx = f"{heading_ctx} {row_text} {a_tag.get_text(' ', strip=True)} {href}"
+                year = extract_year(ctx, 0)
+                if not (CBSE_MIN_YEAR <= year <= CBSE_MAX_YEAR):
+                    continue
+                exam = _detect_cbse_exam(ctx)
+                subject = _match_cbse_subject(ctx)
+                if not exam or not subject:
+                    continue
+                seen_urls.add(href)
+                kind = "COMP" if any(k in ctx.lower() for k in ("compt", "compartment", "supplementary")) else "MAIN"
+                pdfs = _download_archive_pdfs(session, href, PDF_DIR / f"{exam}_board_qp_{year}_{kind.lower()}")
+                ms_map = ms_index.get((exam, subject, year, kind), {})
+                for pdf_path in pdfs:
+                    qs, _ = extract_pdf_questions_and_media(
+                        pdf_path, exam, subject, year, is_marking_scheme=False, paper_kind=kind
+                    )
+                    for idx, q in enumerate(qs, start=1):
+                        if idx in ms_map:
+                            q.marking_steps = [
+                                MarkingStep(
+                                    question_id=q.id,
+                                    step_number=s.step_number,
+                                    step_text=s.step_text,
+                                    marks_allocated=s.marks_allocated,
+                                )
+                                for s in ms_map[idx]
+                            ]
+                    records.extend(qs)
+    except Exception as exc:
+        log.warning("CBSE Board Question Paper scan failed: %s", exc)
+
+    log.info("Source [Official CBSE Board Main/Compartment 2015-2026] -> %d questions (%d MS sets)", len(records), len(ms_index))
+    return records, ms_index
+
+
 def scrape_cbse_pdfs(session: requests.Session) -> list[QuestionRecord]:
     all_records: list[QuestionRecord] = []
+    sqp_pages = _discover_cbse_sqp_pages(session)
 
-    for exam, pages in CBSE_SQP_PAGES.items():
+    for exam, pages in sqp_pages.items():
         downloaded_count = 0
+        seen_sqp_urls: set[str] = set()
         for year, page_url in pages:
-            if downloaded_count >= MAX_PDFS_PER_EXAM:
-                break
-            log.info("Checking CBSE %s SQP index (%d): %s", exam, year, page_url)
+            log.info("Checking CBSE %s SQP index (%s): %s", exam, year or "?", page_url)
             try:
                 resp = session.get(page_url, timeout=30)
                 if resp.status_code != 200:
-                    log.warning("CBSE page returned HTTP %d: %s", resp.status_code, page_url)
+                    log.debug("CBSE page returned HTTP %d: %s", resp.status_code, page_url)
                     continue
             except Exception as exc:
                 log.warning("Could not fetch CBSE page %s: %s", page_url, exc)
@@ -1073,8 +1487,6 @@ def scrape_cbse_pdfs(session: requests.Session) -> list[QuestionRecord]:
 
             soup = BeautifulSoup(resp.text, "lxml")
             for row in soup.find_all("tr"):
-                if downloaded_count >= MAX_PDFS_PER_EXAM:
-                    break
                 cells = row.find_all("td")
                 if len(cells) < 2:
                     continue
@@ -1089,30 +1501,35 @@ def scrape_cbse_pdfs(session: requests.Session) -> list[QuestionRecord]:
                     text_low = a_tag.get_text(" ", strip=True).lower()
                     if not href.lower().endswith(".pdf"):
                         continue
-                    if "ms" in text_low or "marking" in text_low or "ms." in href.lower():
+                    if "ms" in text_low or "marking" in text_low or "ms." in href.lower() or "-ms" in href.lower() or "_ms" in href.lower():
                         ms_url = href
                     elif "sqp" in text_low or "sample" in text_low or "sqp" in href.lower():
                         sqp_url = href
 
-                if not sqp_url:
+                if not sqp_url or sqp_url in seen_sqp_urls:
                     continue
+                seen_sqp_urls.add(sqp_url)
 
-                sqp_name = Path(urlparse(sqp_url).path).name or f"{exam}_{subject}_{year}_sqp.pdf"
-                sqp_path = download_pdf(session, sqp_url, PDF_DIR / exam / f"{year}_{sqp_name}")
+                eff_year = year or extract_year(f"{page_url} {sqp_url}", 0)
+                sqp_name = Path(urlparse(sqp_url).path).name or f"{exam}_{subject}_{eff_year}_sqp.pdf"
+                sqp_path = download_pdf(session, sqp_url, PDF_DIR / exam / f"{eff_year}_{sqp_name}")
                 if not sqp_path:
                     continue
                 downloaded_count += 1
 
-                qs, _ = extract_pdf_questions_and_media(sqp_path, exam, subject, year, is_marking_scheme=False)
+                qs, _ = extract_pdf_questions_and_media(
+                    sqp_path, exam, subject, eff_year, is_marking_scheme=False, paper_kind="SQP"
+                )
 
                 ms_map: dict[int, list[MarkingStep]] = {}
                 if ms_url:
-                    ms_name = Path(urlparse(ms_url).path).name or f"{exam}_{subject}_{year}_ms.pdf"
-                    ms_path = download_pdf(session, ms_url, PDF_DIR / exam / f"{year}_{ms_name}")
+                    ms_name = Path(urlparse(ms_url).path).name or f"{exam}_{subject}_{eff_year}_ms.pdf"
+                    ms_path = download_pdf(session, ms_url, PDF_DIR / exam / f"{eff_year}_{ms_name}")
                     if ms_path:
-                        _, ms_map = extract_pdf_questions_and_media(ms_path, exam, subject, year, is_marking_scheme=True)
+                        _, ms_map = extract_pdf_questions_and_media(
+                            ms_path, exam, subject, eff_year, is_marking_scheme=True, paper_kind="SQP"
+                        )
 
-                # Attach parsed marking scheme steps to corresponding question order
                 for idx, q in enumerate(qs, start=1):
                     if idx in ms_map:
                         q.marking_steps = [
@@ -1126,13 +1543,21 @@ def scrape_cbse_pdfs(session: requests.Session) -> list[QuestionRecord]:
                         ]
                 all_records.extend(qs)
 
-        log.info("Source [Official CBSE %s PDFs] -> %d questions (%d PDFs)", exam, sum(1 for r in all_records if r.exam == exam), downloaded_count)
+        log.info(
+            "Source [Official CBSE %s SQP PDFs 2015-2026] -> %d questions (%d PDFs)",
+            exam,
+            sum(1 for r in all_records if r.exam == exam),
+            downloaded_count,
+        )
+
+    board_qs, _ = _scrape_cbse_board_archive(session)
+    all_records.extend(board_qs)
 
     return all_records
 
 
 def scrape_nta_pdfs(session: requests.Session) -> list[QuestionRecord]:
-    """Best-effort downloader for publicly linked official NTA exam PDFs."""
+    """Best-effort downloader for all publicly linked official NTA exam PDFs (no cap)."""
     targets = [
         ("jee_main", "Physics & Chemistry & Mathematics", "https://jeemain.nta.nic.in/"),
         ("neet_ug", "Physics & Chemistry & Biology", "https://neet.nta.nic.in/"),
@@ -1140,10 +1565,9 @@ def scrape_nta_pdfs(session: requests.Session) -> list[QuestionRecord]:
     ]
     records: list[QuestionRecord] = []
     counts: Counter[str] = Counter()
+    seen_urls: set[str] = set()
 
     for exam, default_subject, url in targets:
-        if counts[exam] >= MAX_NTA_PDFS_PER_EXAM:
-            continue
         try:
             resp = session.get(url, timeout=25)
             if resp.status_code != 200:
@@ -1155,9 +1579,9 @@ def scrape_nta_pdfs(session: requests.Session) -> list[QuestionRecord]:
 
         soup = BeautifulSoup(resp.text, "lxml")
         for a_tag in soup.find_all("a", href=True):
-            if counts[exam] >= MAX_NTA_PDFS_PER_EXAM:
-                break
             href = urljoin(url, a_tag["href"].strip())
+            if href in seen_urls:
+                continue
             label = a_tag.get_text(" ", strip=True).lower()
             if not href.lower().endswith(".pdf"):
                 continue
@@ -1166,6 +1590,7 @@ def scrape_nta_pdfs(session: requests.Session) -> list[QuestionRecord]:
             if any(skip in label for skip in ("admit", "notice", "bulletin", "syllabus", "schedule", "result", "press")):
                 continue
 
+            seen_urls.add(href)
             year = extract_year(f"{label} {href}", 0)
             fname = Path(urlparse(href).path).name or f"{exam}_{counts[exam]}.pdf"
             pdf_path = download_pdf(session, href, PDF_DIR / f"nta_{exam}" / fname)
@@ -1178,6 +1603,7 @@ def scrape_nta_pdfs(session: requests.Session) -> list[QuestionRecord]:
                 subject=default_subject.split("&")[0].strip(),
                 year=year,
                 is_marking_scheme=False,
+                paper_kind="NTA",
             )
             records.extend(qs)
 
@@ -1190,18 +1616,27 @@ def scrape_nta_pdfs(session: requests.Session) -> list[QuestionRecord]:
 # ---------------------------------------------------------------------------
 
 def deduplicate_questions(records: list[QuestionRecord]) -> list[QuestionRecord]:
-    seen_sig: set[str] = set()
-    unique: list[QuestionRecord] = []
+    """
+    Deduplicate by (exam, year, SHA-256 of full normalized text, image_url) while
+    preserving repeats across DIFFERENT years for accurate repeat-frequency analytics.
+    When duplicates collide, keep the richer record (options/answer/marking steps).
+    """
+    best_by_sig: dict[str, QuestionRecord] = {}
     for rec in records:
-        norm_text = re.sub(r"\W+", "", rec.question_text.lower())[:240]
+        norm_text = re.sub(r"\W+", "", rec.question_text.lower())
         if len(norm_text) < 10 and not rec.image_url:
             continue
-        sig = f"{rec.exam}|{rec.year}|{norm_text}|{rec.image_url}"
-        if sig in seen_sig:
-            continue
-        seen_sig.add(sig)
-        unique.append(rec)
-    return unique
+        text_hash = hashlib.sha256(norm_text.encode("utf-8")).hexdigest()
+        sig = f"{rec.exam}|{rec.year}|{text_hash}|{rec.image_url}"
+        prev = best_by_sig.get(sig)
+        if prev is None:
+            best_by_sig[sig] = rec
+        else:
+            prev_score = int(bool(prev.options_json)) + int(bool(prev.correct_answer)) + len(prev.marking_steps) + int(prev.chapter != "General")
+            cur_score = int(bool(rec.options_json)) + int(bool(rec.correct_answer)) + len(rec.marking_steps) + int(rec.chapter != "General")
+            if cur_score > prev_score:
+                best_by_sig[sig] = rec
+    return list(best_by_sig.values())
 
 
 class UnionFind:
@@ -1530,9 +1965,10 @@ def main() -> int:
     session = make_http_session()
     collected: list[QuestionRecord] = []
 
-    # 1. Open structured datasets
+    # 1. Open structured datasets (no caps)
     collected.extend(load_hostserver_jee_main())
     collected.extend(load_samkarya_questions())
+    collected.extend(load_hf_neet_dataset())
     collected.extend(load_hf_jee_neet_benchmark())
 
     # 2. Official PDF downloads & PyMuPDF extraction
