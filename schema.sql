@@ -1,6 +1,6 @@
 -- Offline SQLite Schema for Fokused PYQ Databases
 -- Shared across: cbse_10.db, cbse_12.db, jee_main.db, neet_ug.db
--- Schema Version: 1
+-- Schema Version: 2
 
 PRAGMA journal_mode = DELETE;
 PRAGMA foreign_keys = ON;
@@ -14,9 +14,13 @@ CREATE TABLE IF NOT EXISTS questions (
     image_url          TEXT,
     options_json       TEXT,
     correct_answer     TEXT,
+    correct_option     TEXT,
+    explanation        TEXT,
+    answer_key         TEXT,
     year               INT,
     marks              INT,
     type               TEXT,
+    question_type      TEXT,
     concept_name       TEXT,
     concept_cluster_id TEXT,
     repeat_count       INT,

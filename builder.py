@@ -61,10 +61,10 @@ from urllib3.util.retry import Retry
 
 REPO_OWNER = "omkargzp78-design"
 REPO_NAME = "fokused-pyq-db"
-VERSION = os.environ.get("RELEASE_VERSION", "v1.5.0").strip() or "v1.5.0"
+VERSION = os.environ.get("RELEASE_VERSION", "v2.0.0").strip() or "v2.0.0"
 RELEASE_BASE_URL = f"https://github.com/{REPO_OWNER}/{REPO_NAME}/releases/download/{VERSION}"
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 EMBEDDING_MODEL = "BAAI/bge-small-en-v1.5"
 SIMILARITY_THRESHOLD = 0.82
 EMBED_BATCH_SIZE = 128
@@ -264,6 +264,9 @@ class QuestionRecord:
     image_url: str = ""
     options_json: str = ""
     correct_answer: str = ""
+    correct_option: str = ""
+    explanation: str = ""
+    answer_key: str = ""
     year: int = 0
     marks: int = 4
     qtype: str = "MCQ"
@@ -884,19 +887,138 @@ def load_samkarya_questions() -> list[QuestionRecord]:
 #           & Kshitij-PES/NEET_Dataset (full open NEET PYQs)
 # ---------------------------------------------------------------------------
 
+def _safe_str(val: Any) -> str:
+    """Safely coerce mixed-type dataset fields (None, list, dict, int, float) to strings."""
+    if val is None:
+        return ""
+    if isinstance(val, str):
+        return val
+    if isinstance(val, (list, dict)):
+        try:
+            return json.dumps(val, ensure_ascii=False)
+        except Exception:
+            return str(val)
+    return str(val)
+
+
+def _normalize_option_letter(raw: Any) -> str:
+    """Extract canonical single MCQ option letter (A/B/C/D) when present."""
+    txt = _safe_str(raw).strip().upper()
+    if not txt:
+        return ""
+    num_map = {"1": "A", "2": "B", "3": "C", "4": "D"}
+    if txt in num_map:
+        return num_map[txt]
+    if txt in {"A", "B", "C", "D"}:
+        return txt
+    m = re.match(r"^\(?([A-D1-4])\)?[\).:\s\-]?$", txt)
+    if m:
+        ch = m.group(1)
+        return num_map.get(ch, ch)
+    m2 = re.search(r"\b(?:OPTION|ANSWER|ANS)?\s*[\(:]?\s*([A-D])\s*[\):.]?\b", txt)
+    return m2.group(1) if m2 else ""
+
+
+def _parse_mcq_from_prompt(text: str) -> tuple[str, dict[str, str]]:
+    """Extract (A)/(B)/(C)/(D) options embedded inside conversational prompt text."""
+    return parse_mcq_from_ocr(text)
+
+
 def load_hf_neet_dataset() -> list[QuestionRecord]:
-    """Ingest all available NEET UG PYQs from Kshitij-PES/NEET_Dataset on Hugging Face."""
+    """
+    Ingest all available NEET UG PYQs from Kshitij-PES/NEET_Dataset using
+    hf_hub_download(filename="dataset.json") + json.load(...) to avoid Arrow schema errors.
+    """
+    try:
+        from huggingface_hub import hf_hub_download
+    except Exception as exc:
+        log.warning("huggingface_hub unavailable for Kshitij-PES/NEET_Dataset: %s", exc)
+        return []
+
+    log.info("Downloading Kshitij-PES/NEET_Dataset/dataset.json via hf_hub_download ...")
+    try:
+        local_path = hf_hub_download(
+            repo_id="Kshitij-PES/NEET_Dataset",
+            repo_type="dataset",
+            filename="dataset.json",
+        )
+        with open(local_path, "r", encoding="utf-8", errors="ignore") as f:
+            payload = json.load(f)
+    except Exception as exc:
+        log.warning("Failed loading Kshitij-PES/NEET_Dataset: %s", exc)
+        return []
+
+    rows = payload if isinstance(payload, list) else (
+        payload.get("data") or payload.get("questions") or payload.get("train") or list(payload.values())
+        if isinstance(payload, dict) else []
+    )
+    if not isinstance(rows, list):
+        return []
+
+    records: list[QuestionRecord] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        qtext = normalize_latex(_safe_str(row.get("question")))
+        statements = row.get("statements")
+        if isinstance(statements, list) and statements:
+            stmt_txt = "\n".join(clean_whitespace(_safe_str(s)) for s in statements if _safe_str(s).strip())
+            if stmt_txt and stmt_txt not in qtext:
+                qtext = f"{qtext}\n{stmt_txt}".strip()
+        if len(qtext) < 12:
+            continue
+
+        opts = parse_options(row.get("options"))
+        ans_raw = row.get("correct_answer_key") or row.get("correct_answer") or row.get("answer") or ""
+        ans_str = _safe_str(ans_raw).strip()
+        correct_opt = _normalize_option_letter(ans_str)
+        subject = normalize_subject(_safe_str(row.get("subject")), "neet_ug")
+        chapter = normalize_chapter(_safe_str(row.get("topic") or row.get("chapter") or "General"))
+        year = extract_year(_safe_str(row.get("year") or row.get("question_id") or row.get("entry_id")), fallback=0)
+        raw_id = _safe_str(row.get("question_id") or row.get("entry_id"))
+        qid = stable_id("hf_neet", raw_id, year, qtext)
+
+        explanation = clean_whitespace(_safe_str(row.get("brief_explanation") or row.get("explanation") or row.get("output")))
+        marking_steps = parse_solution_steps(qid, explanation, 4) if explanation else []
+        is_mcq = bool(opts) or _safe_str(row.get("type")).upper().startswith("MCQ")
+
+        records.append(
+            QuestionRecord(
+                id=qid,
+                exam="neet_ug",
+                subject=subject,
+                chapter=chapter,
+                question_text=qtext,
+                image_url="",
+                options_json=json.dumps(opts, ensure_ascii=False) if opts else "",
+                correct_answer=correct_opt or ans_str,
+                correct_option=correct_opt,
+                explanation=explanation,
+                answer_key=ans_str or correct_opt,
+                year=year,
+                marks=4,
+                qtype="MCQ" if is_mcq else "MCQ",
+                marking_steps=marking_steps,
+            )
+        )
+
+    log.info("Source [HuggingFace Kshitij-PES/NEET_Dataset (dataset.json)] -> %d NEET UG questions", len(records))
+    return records
+
+
+def load_hf_catchshubham_neet() -> list[QuestionRecord]:
+    """Ingest NEET MCQs & explanations from catchshubham/neet-dataset on Hugging Face."""
     try:
         from datasets import load_dataset
     except Exception as exc:
-        log.warning("datasets library unavailable for NEET dataset: %s", exc)
+        log.warning("datasets library unavailable for catchshubham/neet-dataset: %s", exc)
         return []
 
-    log.info("Loading Hugging Face dataset Kshitij-PES/NEET_Dataset ...")
+    log.info("Loading Hugging Face dataset catchshubham/neet-dataset ...")
     try:
-        ds_dict = load_dataset("Kshitij-PES/NEET_Dataset")
+        ds_dict = load_dataset("catchshubham/neet-dataset")
     except Exception as exc:
-        log.warning("Failed loading Kshitij-PES/NEET_Dataset: %s", exc)
+        log.warning("Failed loading catchshubham/neet-dataset: %s", exc)
         return []
 
     records: list[QuestionRecord] = []
@@ -904,25 +1026,53 @@ def load_hf_neet_dataset() -> list[QuestionRecord]:
         for row in ds:
             if not isinstance(row, dict):
                 continue
-            qtext = normalize_latex(row.get("question") or "")
-            statements = row.get("statements")
-            if isinstance(statements, list) and statements:
-                stmt_txt = "\n".join(clean_whitespace(str(s)) for s in statements if str(s).strip())
-                if stmt_txt and stmt_txt not in qtext:
-                    qtext = f"{qtext}\n{stmt_txt}".strip()
+            qtext = ""
+            explanation = ""
+            opts: dict[str, str] = {}
+            msgs = row.get("messages") or row.get("conversations")
+            if isinstance(msgs, list):
+                for m in msgs:
+                    if not isinstance(m, dict):
+                        continue
+                    role = _safe_str(m.get("role") or m.get("from")).lower()
+                    content = _safe_str(m.get("content") or m.get("value")).strip()
+                    if role in {"user", "human"} and not qtext:
+                        qtext = content
+                    elif role in {"assistant", "gpt", "model"} and not explanation:
+                        explanation = content
+            if not qtext:
+                qtext = _safe_str(row.get("question") or row.get("prompt") or row.get("instruction") or row.get("input"))
+            if not explanation:
+                explanation = _safe_str(row.get("explanation") or row.get("solution") or row.get("response") or row.get("output"))
+
+            qtext = normalize_latex(qtext)
             if len(qtext) < 12:
                 continue
 
-            opts = parse_options(row.get("options"))
-            ans_raw = row.get("correct_answer_key") or row.get("correct_answer") or ""
-            ans_str = str(ans_raw).strip().upper() if isinstance(ans_raw, str) else json.dumps(ans_raw, ensure_ascii=False)
-            subject = normalize_subject(str(row.get("subject") or ""), "neet_ug")
-            chapter = normalize_chapter(str(row.get("topic") or row.get("chapter") or "General"))
-            year = extract_year(row.get("year") or row.get("question_id") or row.get("entry_id"), fallback=0)
-            raw_id = row.get("question_id") or row.get("entry_id") or ""
-            qid = stable_id("hf_neet", raw_id, year, qtext)
+            opts = parse_options(row.get("options") or row.get("choices"))
+            if not opts:
+                stem, extracted_opts = _parse_mcq_from_prompt(qtext)
+                if extracted_opts:
+                    qtext = stem
+                    opts = extracted_opts
 
-            explanation = str(row.get("brief_explanation") or row.get("output") or "").strip()
+            ans_raw = row.get("correct_answer") or row.get("correct_option") or row.get("answer") or ""
+            ans_str = _safe_str(ans_raw).strip()
+            correct_opt = _normalize_option_letter(ans_str)
+            if not correct_opt and explanation:
+                m_ans = re.search(r"(?:correct answer|answer|correct option)\s*(?:is|:)\s*\(?([A-D])\)?\b", explanation, flags=re.I)
+                if m_ans:
+                    correct_opt = m_ans.group(1).upper()
+
+            subject = normalize_subject(_safe_str(row.get("subject")), "neet_ug")
+            ch_raw = row.get("chapter") or row.get("topic")
+            if isinstance(ch_raw, list) and ch_raw:
+                ch_raw = ch_raw[0]
+            chapter = normalize_chapter(_safe_str(ch_raw or "General"))
+            if chapter == "General":
+                chapter = _infer_chapter_from_text(qtext, subject, "General")
+            year = extract_year(_safe_str(row.get("year") or qtext), fallback=0)
+            qid = stable_id("hf_catchshubham", split_name, year, qtext)
             marking_steps = parse_solution_steps(qid, explanation, 4) if explanation else []
 
             records.append(
@@ -934,15 +1084,151 @@ def load_hf_neet_dataset() -> list[QuestionRecord]:
                     question_text=qtext,
                     image_url="",
                     options_json=json.dumps(opts, ensure_ascii=False) if opts else "",
-                    correct_answer=ans_str,
+                    correct_answer=correct_opt or ans_str,
+                    correct_option=correct_opt,
+                    explanation=clean_whitespace(explanation),
+                    answer_key=ans_str or correct_opt,
                     year=year,
                     marks=4,
-                    qtype="MCQ" if opts else str(row.get("type") or "SUBJECTIVE").upper(),
+                    qtype="MCQ",
                     marking_steps=marking_steps,
                 )
             )
 
-    log.info("Source [HuggingFace Kshitij-PES/NEET_Dataset] -> %d NEET UG questions", len(records))
+    log.info("Source [HuggingFace catchshubham/neet-dataset] -> %d NEET UG questions", len(records))
+    return records
+
+
+def load_hf_joyboseroy_neet() -> list[QuestionRecord]:
+    """Ingest 2016–2024 tagged NEET PYQs from joyboseroy/neet-skill-tags-2016-2024."""
+    try:
+        from datasets import load_dataset
+    except Exception as exc:
+        log.warning("datasets library unavailable for joyboseroy/neet-skill-tags-2016-2024: %s", exc)
+        return []
+
+    log.info("Loading Hugging Face dataset joyboseroy/neet-skill-tags-2016-2024 ...")
+    try:
+        ds_dict = load_dataset("joyboseroy/neet-skill-tags-2016-2024")
+    except Exception as exc:
+        log.warning("Failed loading joyboseroy/neet-skill-tags-2016-2024: %s", exc)
+        return []
+
+    records: list[QuestionRecord] = []
+    for split_name, ds in ds_dict.items():
+        for row in ds:
+            if not isinstance(row, dict):
+                continue
+            qtext = normalize_latex(_safe_str(row.get("question")))
+            if len(qtext) < 12:
+                continue
+            opts = parse_options(row.get("options"))
+            if not opts:
+                stem, extracted_opts = _parse_mcq_from_prompt(qtext)
+                if extracted_opts:
+                    qtext = stem
+                    opts = extracted_opts
+            ans_str = _safe_str(row.get("correct_answer") or row.get("answer")).strip()
+            correct_opt = _normalize_option_letter(ans_str)
+            subject = normalize_subject(_safe_str(row.get("subject")), "neet_ug")
+            chapter = normalize_chapter(_safe_str(row.get("chapter") or row.get("topic") or "General"))
+            year = extract_year(_safe_str(row.get("year")), fallback=0)
+            evidence = clean_whitespace(_safe_str(row.get("skill_evidence")))
+            ncert_ref = clean_whitespace(_safe_str(row.get("ncert_reference")))
+            explanation = " | ".join(p for p in (evidence, f"NCERT: {ncert_ref}" if ncert_ref else "") if p)
+            qid = stable_id("hf_joyboseroy", split_name, year, qtext)
+
+            records.append(
+                QuestionRecord(
+                    id=qid,
+                    exam="neet_ug",
+                    subject=subject,
+                    chapter=chapter,
+                    question_text=qtext,
+                    image_url="",
+                    options_json=json.dumps(opts, ensure_ascii=False) if opts else "",
+                    correct_answer=correct_opt or ans_str,
+                    correct_option=correct_opt,
+                    explanation=explanation,
+                    answer_key=ans_str or correct_opt,
+                    year=year,
+                    marks=4,
+                    qtype="MCQ",
+                    marking_steps=parse_solution_steps(qid, explanation, 4) if explanation else [],
+                )
+            )
+
+    log.info("Source [HuggingFace joyboseroy/neet-skill-tags-2016-2024] -> %d NEET UG questions", len(records))
+    return records
+
+
+def load_hf_nalanda_bench() -> list[QuestionRecord]:
+    """
+    Ingest JEE/NEET benchmark MCQs from Nalandadata/NalandaJEENEETBench
+    (gracefully falls back to Nalandadata/NalandaJEENEETBench-sample if main repo is gated).
+    """
+    try:
+        from datasets import load_dataset
+    except Exception as exc:
+        log.warning("datasets library unavailable for NalandaJEENEETBench: %s", exc)
+        return []
+
+    ds_dict = None
+    used_repo = ""
+    for repo in ("Nalandadata/NalandaJEENEETBench", "Nalandadata/NalandaJEENEETBench-sample"):
+        try:
+            log.info("Trying Hugging Face dataset %s ...", repo)
+            ds_dict = load_dataset(repo)
+            used_repo = repo
+            break
+        except Exception as exc:
+            log.info("Could not access %s (%s) — trying fallback if available", repo, exc)
+    if ds_dict is None:
+        return []
+
+    records: list[QuestionRecord] = []
+    for split_name, ds in ds_dict.items():
+        for row in ds:
+            if not isinstance(row, dict):
+                continue
+            origin = _safe_str(row.get("exam_source") or row.get("exam") or row.get("subject")).lower()
+            if "neet" in origin or "bio" in origin:
+                exam = "neet_ug"
+            else:
+                exam = "jee_main"
+            qtext = normalize_latex(_safe_str(row.get("question") or row.get("text")))
+            if len(qtext) < 12:
+                continue
+            opts = parse_options(row.get("options") or row.get("choices"))
+            ans_str = _safe_str(row.get("answer") or row.get("solution_key") or row.get("correct_option")).strip()
+            correct_opt = _normalize_option_letter(ans_str)
+            explanation = clean_whitespace(_safe_str(row.get("solution") or row.get("explanation")))
+            subject = normalize_subject(_safe_str(row.get("subject")), exam)
+            chapter = normalize_chapter(_safe_str(row.get("chapter") or row.get("topic") or _infer_chapter_from_text(qtext, subject, "General")))
+            year = extract_year(_safe_str(row.get("year") or row.get("exam_source")), fallback=0)
+            qid = stable_id("hf_nalanda", exam, row.get("id") or row.get("question_id") or "", year, qtext)
+
+            records.append(
+                QuestionRecord(
+                    id=qid,
+                    exam=exam,
+                    subject=subject,
+                    chapter=chapter,
+                    question_text=qtext,
+                    image_url="",
+                    options_json=json.dumps(opts, ensure_ascii=False) if opts else "",
+                    correct_answer=correct_opt or ans_str,
+                    correct_option=correct_opt,
+                    explanation=explanation,
+                    answer_key=ans_str or correct_opt,
+                    year=year,
+                    marks=4,
+                    qtype="MCQ",
+                    marking_steps=parse_solution_steps(qid, explanation, 4) if explanation else [],
+                )
+            )
+
+    log.info("Source [%s] -> %d JEE/NEET MCQ questions", used_repo, len(records))
     return records
 
 
@@ -1825,9 +2111,10 @@ def build_pack_zip(
             """
             INSERT OR REPLACE INTO questions (
                 id, exam, subject, chapter, question_text, image_url,
-                options_json, correct_answer, year, marks, type,
+                options_json, correct_answer, correct_option, explanation, answer_key,
+                year, marks, type, question_type,
                 concept_name, concept_cluster_id, repeat_count, years_asked
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             [
                 (
@@ -1839,9 +2126,13 @@ def build_pack_zip(
                     r.image_url,
                     r.options_json,
                     r.correct_answer,
+                    r.correct_option or _normalize_option_letter(r.correct_answer),
+                    r.explanation or (" ".join(s.step_text for s in r.marking_steps)[:2000] if r.marking_steps else ""),
+                    r.answer_key or r.correct_answer,
                     r.year,
                     r.marks,
-                    r.qtype,
+                    "MCQ" if (r.exam in {"jee_main", "neet_ug"} or bool(r.options_json)) else r.qtype,
+                    "MCQ" if (r.exam in {"jee_main", "neet_ug"} or bool(r.options_json)) else r.qtype,
                     r.concept_name,
                     r.concept_cluster_id,
                     r.repeat_count,
@@ -1969,6 +2260,9 @@ def main() -> int:
     collected.extend(load_hostserver_jee_main())
     collected.extend(load_samkarya_questions())
     collected.extend(load_hf_neet_dataset())
+    collected.extend(load_hf_catchshubham_neet())
+    collected.extend(load_hf_joyboseroy_neet())
+    collected.extend(load_hf_nalanda_bench())
     collected.extend(load_hf_jee_neet_benchmark())
 
     # 2. Official PDF downloads & PyMuPDF extraction
