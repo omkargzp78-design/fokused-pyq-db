@@ -1,0 +1,26 @@
+# Pinned dependencies for Python 3.11 (GitHub Actions ubuntu-latest CPU runner)
+# Note: In CI, torch is installed from https://download.pytorch.org/whl/cpu
+# to avoid downloading large CUDA wheels on CPU-only runners.
+
+# Core ML / semantic clustering
+torch==2.6.0
+transformers==4.49.0
+huggingface-hub==0.29.1
+sentence-transformers==3.4.1
+numpy==1.26.4
+scipy==1.15.2
+scikit-learn==1.6.1
+
+# Open datasets & Hugging Face loading
+datasets==3.3.2
+pyarrow==19.0.1
+
+# PDF parsing, math extraction & WebP diagram compression
+PyMuPDF==1.25.3
+Pillow==11.2.1
+
+# HTTP scraping & CLI progress
+requests==2.32.3
+beautifulsoup4==4.13.3
+lxml==5.3.1
+tqdm==4.67.1

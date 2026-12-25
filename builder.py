@@ -1,0 +1,1572 @@
+#!/usr/bin/env python3
+"""
+Fokused Offline SQLite PYQ Database Builder
+-------------------------------------------
+Runs in GitHub Actions (CPU-only Ubuntu runner) to build 4 compressed offline
+SQLite databases with semantic repetition clustering and WebP diagram assets:
+
+  - cbse_10.db.zip
+  - cbse_12.db.zip
+  - jee_main.db.zip
+  - neet_ug.db.zip
+  - manifest.json
+
+Sources:
+  1. HostServer001/jee_mains_pyqs_data_base (GitHub)
+  2. Samkarya/online-exam-questions (GitHub)
+  3. Reja1/jee-neet-benchmark (Hugging Face)
+  4. Official CBSE Academic Class X & XII SQP / Marking Scheme PDFs
+  5. Official NTA archives (JEE Main & NEET UG PDFs, best-effort)
+
+Clustering:
+  - Model: BAAI/bge-small-en-v1.5 (fast CPU inference via sentence-transformers)
+  - Scope: Per (exam, subject, chapter)
+  - Rule: Connected components (Union-Find) where cosine similarity > 0.82
+"""
+
+from __future__ import annotations
+
+import csv
+import hashlib
+import importlib.util
+import io
+import json
+import logging
+import os
+import pickle
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import zipfile
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterable
+from urllib.parse import urljoin, urlparse
+
+import fitz  # PyMuPDF
+import numpy as np
+import requests
+from bs4 import BeautifulSoup
+from PIL import Image
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+
+REPO_OWNER = "omkargzp78-design"
+REPO_NAME = "fokused-pyq-db"
+VERSION = os.environ.get("RELEASE_VERSION", "v1.4.0").strip() or "v1.4.0"
+RELEASE_BASE_URL = f"https://github.com/{REPO_OWNER}/{REPO_NAME}/releases/download/{VERSION}"
+
+SCHEMA_VERSION = 1
+EMBEDDING_MODEL = "BAAI/bge-small-en-v1.5"
+SIMILARITY_THRESHOLD = 0.82
+EMBED_BATCH_SIZE = 64
+SIM_CHUNK_SIZE = 512
+
+WEBP_QUALITY = 76
+MAX_IMAGE_DIM = 1280
+MIN_IMAGE_DIM = 80
+
+ROOT_DIR = Path(__file__).resolve().parent
+SCHEMA_PATH = ROOT_DIR / "schema.sql"
+WORK_DIR = ROOT_DIR / "_tmp"
+REPOS_DIR = WORK_DIR / "repos"
+PDF_DIR = WORK_DIR / "pdfs"
+MEDIA_DIR = WORK_DIR / "media"
+BUILD_DIR = WORK_DIR / "build"
+
+PACK_META: dict[str, dict[str, str]] = {
+    "cbse_10": {
+        "name": "CBSE Class 10 PYQ Pack",
+        "filename": "cbse_10.db.zip",
+    },
+    "cbse_12": {
+        "name": "CBSE Class 12 PYQ Pack",
+        "filename": "cbse_12.db.zip",
+    },
+    "jee_main": {
+        "name": "JEE Main PYQ Pack",
+        "filename": "jee_main.db.zip",
+    },
+    "neet_ug": {
+        "name": "NEET UG PYQ Pack",
+        "filename": "neet_ug.db.zip",
+    },
+}
+
+USER_AGENT = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 "
+    "FokusedPYQBuilder/1.4"
+)
+
+# Official CBSE Academic SQP & Marking Scheme archive pages
+CBSE_SQP_PAGES: dict[str, list[tuple[int, str]]] = {
+    "cbse_10": [
+        (2026, "https://cbseacademic.nic.in/SQP_CLASSX_2025-26.html"),
+        (2025, "https://cbseacademic.nic.in/SQP_CLASSX_2024-25.html"),
+        (2024, "https://cbseacademic.nic.in/SQP_CLASSX_2023-24.html"),
+        (2023, "https://cbseacademic.nic.in/SQP_CLASSX_2022-23.html"),
+    ],
+    "cbse_12": [
+        (2026, "https://cbseacademic.nic.in/SQP_CLASSXII_2025-26.html"),
+        (2025, "https://cbseacademic.nic.in/SQP_CLASSXII_2024-25.html"),
+        (2024, "https://cbseacademic.nic.in/SQP_CLASSXII_2023-24.html"),
+        (2023, "https://cbseacademic.nic.in/SQP_CLASSXII_2022-23.html"),
+    ],
+}
+
+# Limit CBSE PDF scraping to core subjects (normalized lowercase substrings)
+CBSE_ALLOWED_SUBJECTS = {
+    "science": "Science",
+    "mathematics (standard)": "Mathematics",
+    "mathematics standard": "Mathematics",
+    "mathematics (basic)": "Mathematics Basic",
+    "mathematics basic": "Mathematics Basic",
+    "mathematics": "Mathematics",
+    "maths": "Mathematics",
+    "physics": "Physics",
+    "chemistry": "Chemistry",
+    "biology": "Biology",
+    "social science": "Social Science",
+    "english": "English",
+    "computer science": "Computer Science",
+    "informatics practices": "Informatics Practices",
+    "economics": "Economics",
+    "accountancy": "Accountancy",
+    "business studies": "Business Studies",
+}
+
+MAX_PDFS_PER_EXAM = int(os.environ.get("MAX_PDFS_PER_EXAM", "24"))
+MAX_NTA_PDFS_PER_EXAM = int(os.environ.get("MAX_NTA_PDFS_PER_EXAM", "10"))
+
+# Unicode-to-LaTeX replacement table for PDF math extraction
+MATH_SYMBOL_MAP = {
+    "α": r"\alpha",
+    "β": r"\beta",
+    "γ": r"\gamma",
+    "δ": r"\delta",
+    "Δ": r"\Delta",
+    "ε": r"\epsilon",
+    "θ": r"\theta",
+    "λ": r"\lambda",
+    "μ": r"\mu",
+    "π": r"\pi",
+    "ρ": r"\rho",
+    "σ": r"\sigma",
+    "Σ": r"\sum",
+    "φ": r"\phi",
+    "ω": r"\omega",
+    "Ω": r"\Omega",
+    "∫": r"\int",
+    "∑": r"\sum",
+    "∏": r"\prod",
+    "√": r"\sqrt{}",
+    "∞": r"\infty",
+    "≈": r"\approx",
+    "≠": r"\neq",
+    "≤": r"\leq",
+    "≥": r"\geq",
+    "±": r"\pm",
+    "×": r"\times",
+    "÷": r"\div",
+    "·": r"\cdot",
+    "→": r"\rightarrow",
+    "⇒": r"\Rightarrow",
+    "⇔": r"\Leftrightarrow",
+    "∈": r"\in",
+    "∉": r"\notin",
+    "⊂": r"\subset",
+    "∪": r"\cup",
+    "∩": r"\cap",
+    "∂": r"\partial",
+    "∇": r"\nabla",
+    "°": r"^\circ",
+    "²": r"^2",
+    "³": r"^3",
+}
+
+STOPWORDS = {
+    "the", "and", "for", "that", "this", "with", "from", "are", "was", "were",
+    "have", "has", "had", "not", "but", "what", "which", "who", "when", "where",
+    "why", "how", "all", "any", "both", "each", "more", "most", "other", "some",
+    "such", "only", "own", "same", "than", "too", "very", "can", "will", "just",
+    "should", "now", "find", "value", "following", "given", "below", "above",
+    "option", "options", "correct", "statement", "statements", "question",
+    "calculate", "determine", "choose", "select", "then", "into", "about",
+    "over", "under", "between", "after", "before", "also", "one", "two", "three",
+    "four", "five", "six", "let", "if", "its", "their", "them", "they", "you",
+    "your", "does", "did", "done", "being", "been", "is", "in", "on", "at", "of",
+    "to", "by", "as", "an", "or", "be", "no", "so", "up", "out",
+}
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)-7s | %(message)s",
+    datefmt="%H:%M:%S",
+)
+log = logging.getLogger("fokused-builder")
+
+
+# ---------------------------------------------------------------------------
+# Data models
+# ---------------------------------------------------------------------------
+
+@dataclass
+class MarkingStep:
+    question_id: str
+    step_number: int
+    step_text: str
+    marks_allocated: float = 0.0
+
+
+@dataclass
+class QuestionRecord:
+    id: str
+    exam: str
+    subject: str
+    chapter: str
+    question_text: str
+    image_url: str = ""
+    options_json: str = ""
+    correct_answer: str = ""
+    year: int = 0
+    marks: int = 4
+    qtype: str = "MCQ"
+    concept_name: str = ""
+    concept_cluster_id: str = ""
+    repeat_count: int = 1
+    years_asked: str = "[]"
+    marking_steps: list[MarkingStep] = field(default_factory=list)
+
+
+@dataclass
+class ConceptAnalytics:
+    concept_cluster_id: str
+    subject: str
+    chapter: str
+    concept_name: str
+    total_repeats: int
+    years_list: str
+    repetition_probability: float
+
+
+# ---------------------------------------------------------------------------
+# Utilities
+# ---------------------------------------------------------------------------
+
+def make_http_session() -> requests.Session:
+    session = requests.Session()
+    session.headers.update({"User-Agent": USER_AGENT})
+    retry = Retry(
+        total=3,
+        backoff_factor=1.5,
+        status_forcelist=[429, 500, 502, 503, 504],
+        allowed_methods=["GET", "HEAD"],
+    )
+    adapter = HTTPAdapter(max_retries=retry)
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+    return session
+
+
+def slugify(text: str, max_len: int = 32) -> str:
+    value = re.sub(r"[^a-z0-9]+", "_", (text or "general").lower()).strip("_")
+    return (value[:max_len].strip("_")) or "general"
+
+
+def stable_id(prefix: str, *parts: Any) -> str:
+    digest = hashlib.sha256("|".join(str(p) for p in parts).encode("utf-8")).hexdigest()[:16]
+    return f"{slugify(prefix, 16)}_{digest}"
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def clean_whitespace(text: str) -> str:
+    text = re.sub(r"\r\n?", "\n", str(text or ""))
+    text = re.sub(r"[ \t\f\v]+", " ", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
+def normalize_latex(text: str) -> str:
+    """Wrap isolated unicode math expressions into inline $...$ LaTeX."""
+    text = clean_whitespace(text)
+    if not text:
+        return ""
+
+    # Already has LaTeX delimiters: leave mostly intact
+    has_latex = "$" in text or r"\(" in text or r"\[" in text
+
+    # Convert inline \(...\) -> $...$ and \[...\] -> $...$ for consistency
+    text = re.sub(r"\\\((.+?)\\\)", lambda m: f"${m.group(1).strip()}$", text, flags=re.S)
+    text = re.sub(r"\\\[(.+?)\\\]", lambda m: f"${m.group(1).strip()}$", text, flags=re.S)
+
+    if has_latex:
+        return text
+
+    # Convert simple unicode symbols inside math tokens
+    def replace_symbols(match: re.Match[str]) -> str:
+        token = match.group(0)
+        converted = "".join(MATH_SYMBOL_MAP.get(ch, ch) for ch in token)
+        return f"${converted}$" if converted != token else token
+
+    math_chars = "".join(re.escape(k) for k in MATH_SYMBOL_MAP)
+    pattern = re.compile(rf"[A-Za-z0-9_]*[{math_chars}][A-Za-z0-9_{math_chars}\^/\-\+=\(\)]*")
+    return pattern.sub(replace_symbols, text)
+
+
+def normalize_subject(raw: str, exam: str) -> str:
+    s = clean_whitespace(raw).lower()
+    if not s:
+        return "General"
+    mapping = {
+        "phy": "Physics",
+        "physics": "Physics",
+        "chem": "Chemistry",
+        "chemistry": "Chemistry",
+        "math": "Mathematics",
+        "maths": "Mathematics",
+        "mathematics": "Mathematics",
+        "bio": "Biology",
+        "biology": "Biology",
+        "botany": "Biology",
+        "zoology": "Biology",
+        "sci": "Science",
+        "science": "Science",
+        "social": "Social Science",
+        "english": "English",
+        "computer": "Computer Science",
+        "informatics": "Informatics Practices",
+        "economics": "Economics",
+        "account": "Accountancy",
+        "business": "Business Studies",
+    }
+    for key, val in mapping.items():
+        if key in s:
+            return val
+    return s.title() if len(s) <= 40 else ("Science" if exam.startswith("cbse") else "General")
+
+
+def normalize_chapter(raw: str) -> str:
+    s = clean_whitespace(raw)
+    if not s or s.lower() in {"none", "null", "unknown", "n/a", "misc"}:
+        return "General"
+    return s[:120]
+
+
+def extract_year(value: Any, fallback: int = 0) -> int:
+    if isinstance(value, int) and 1990 <= value <= 2035:
+        return value
+    m = re.search(r"\b(199\d|20[0-3]\d)\b", str(value or ""))
+    return int(m.group(1)) if m else fallback
+
+
+def parse_options(raw: Any) -> dict[str, str]:
+    if not raw:
+        return {}
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except json.JSONDecodeError:
+            return {}
+    out: dict[str, str] = {}
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            key = str(k).strip().upper().rstrip(").:")
+            val = normalize_latex(v.get("text", "") if isinstance(v, dict) else str(v))
+            if key and val:
+                out[key] = val
+    elif isinstance(raw, list):
+        labels = ["A", "B", "C", "D", "E", "F"]
+        for i, item in enumerate(raw):
+            label = labels[i] if i < len(labels) else str(i + 1)
+            val = normalize_latex(item.get("text", "") if isinstance(item, dict) else str(item))
+            if val:
+                out[label] = val
+    return out
+
+
+def parse_solution_steps(question_id: str, solution_text: str, total_marks: int = 0) -> list[MarkingStep]:
+    text = normalize_latex(solution_text)
+    if not text:
+        return []
+    # Split on explicit step markers or double newlines
+    parts = re.split(r"(?:\n\s*(?:Step\s*\d+[:.)\-]?|\d+[.)])\s*|\n{2,})", text)
+    parts = [p.strip() for p in parts if p and len(p.strip()) >= 8]
+    if not parts:
+        parts = [text]
+    parts = parts[:12]
+    per_step = round(total_marks / len(parts), 2) if total_marks > 0 else 0.0
+    return [
+        MarkingStep(
+            question_id=question_id,
+            step_number=idx + 1,
+            step_text=chunk[:2000],
+            marks_allocated=per_step,
+        )
+        for idx, chunk in enumerate(parts)
+    ]
+
+
+def save_image_as_webp(img: Image.Image, dest_path: Path) -> bool:
+    """Resize if oversized and save as compressed WebP."""
+    try:
+        if img.width < MIN_IMAGE_DIM or img.height < MIN_IMAGE_DIM:
+            return False
+        if img.mode not in ("RGB", "RGBA"):
+            img = img.convert("RGB")
+        if max(img.width, img.height) > MAX_IMAGE_DIM:
+            img.thumbnail((MAX_IMAGE_DIM, MAX_IMAGE_DIM), Image.Resampling.LANCZOS)
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        img.save(dest_path, format="WEBP", quality=WEBP_QUALITY, method=4)
+        return True
+    except Exception as exc:
+        log.debug("Failed saving WebP %s: %s", dest_path, exc)
+        return False
+
+
+def git_shallow_clone(repo_url: str, target_dir: Path) -> bool:
+    if target_dir.exists():
+        log.info("Using existing clone at %s", target_dir)
+        return True
+    target_dir.parent.mkdir(parents=True, exist_ok=True)
+    log.info("Cloning %s ...", repo_url)
+    try:
+        subprocess.run(
+            ["git", "clone", "--depth", "1", repo_url, str(target_dir)],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=300,
+        )
+        return True
+    except Exception as exc:
+        log.warning("Could not clone %s: %s", repo_url, exc)
+        return False
+
+
+# ---------------------------------------------------------------------------
+# Source 1: HostServer001/jee_mains_pyqs_data_base
+# ---------------------------------------------------------------------------
+
+def _iter_objects(obj: Any, path_hint: str = "") -> Iterable[tuple[dict[str, Any], str]]:
+    """Recursively yield question-like dicts from arbitrary JSON/pickle trees."""
+    if isinstance(obj, dict):
+        keys_lower = {str(k).lower() for k in obj.keys()}
+        q_keys = {"question", "question_text", "text", "content", "prompt", "body", "title"}
+        if keys_lower & q_keys and len(str(next((obj[k] for k in obj if str(k).lower() in q_keys), ""))) >= 12:
+            yield obj, path_hint
+            return
+        for k, v in obj.items():
+            yield from _iter_objects(v, f"{path_hint}/{k}")
+    elif isinstance(obj, list):
+        for item in obj:
+            yield from _iter_objects(item, path_hint)
+    elif hasattr(obj, "__dict__"):
+        # Handle custom Chapter / Question Python objects in cache pickles
+        d = {k: v for k, v in vars(obj).items() if not k.startswith("_")}
+        yield from _iter_objects(d, f"{path_hint}/{obj.__class__.__name__}")
+
+
+def _record_from_generic_dict(item: dict[str, Any], exam: str, source_tag: str, hint: str) -> QuestionRecord | None:
+    lower_map = {str(k).lower(): v for k, v in item.items()}
+
+    qtext = ""
+    for key in ("question_text", "question", "content", "prompt", "body", "text"):
+        val = lower_map.get(key)
+        if isinstance(val, dict):
+            val = val.get("text") or val.get("en") or ""
+        if isinstance(val, str) and len(val.strip()) >= 10:
+            qtext = normalize_latex(val)
+            break
+    if not qtext:
+        return None
+
+    subject_raw = (
+        lower_map.get("subject")
+        or lower_map.get("subject_name")
+        or hint
+    )
+    chapter_raw = (
+        lower_map.get("chapter")
+        or lower_map.get("chapter_name")
+        or lower_map.get("topic")
+        or "General"
+    )
+    year = extract_year(
+        lower_map.get("year")
+        or lower_map.get("exam_year")
+        or lower_map.get("paper")
+        or hint,
+        fallback=0,
+    )
+    opts = parse_options(lower_map.get("options") or lower_map.get("choices"))
+    ans_raw = (
+        lower_map.get("correct_answer")
+        or lower_map.get("correctoption")
+        or lower_map.get("correct_option")
+        or lower_map.get("answer")
+        or ""
+    )
+    if isinstance(ans_raw, (list, dict)):
+        correct_answer = json.dumps(ans_raw, ensure_ascii=False)
+    else:
+        correct_answer = str(ans_raw).strip()
+
+    qtype = str(lower_map.get("type") or lower_map.get("question_type") or ("MCQ" if opts else "INTEGER")).upper()
+    marks_raw = lower_map.get("marks")
+    marks = int(marks_raw) if isinstance(marks_raw, (int, float)) and marks_raw > 0 else 4
+
+    qid_raw = lower_map.get("id") or lower_map.get("question_id") or ""
+    qid = stable_id(source_tag, exam, qid_raw, year, qtext[:120])
+
+    sol_raw = lower_map.get("solution") or lower_map.get("explanation") or ""
+    if isinstance(sol_raw, dict):
+        sol_raw = sol_raw.get("text") or sol_raw.get("en") or ""
+    marking_steps = parse_solution_steps(qid, str(sol_raw), marks)
+
+    return QuestionRecord(
+        id=qid,
+        exam=exam,
+        subject=normalize_subject(str(subject_raw), exam),
+        chapter=normalize_chapter(str(chapter_raw)),
+        question_text=qtext,
+        image_url="",
+        options_json=json.dumps(opts, ensure_ascii=False) if opts else "",
+        correct_answer=correct_answer,
+        year=year,
+        marks=marks,
+        qtype=qtype,
+        marking_steps=marking_steps,
+    )
+
+
+def load_hostserver_jee_main() -> list[QuestionRecord]:
+    repo_dir = REPOS_DIR / "jee_mains_pyqs_data_base"
+    if not git_shallow_clone("https://github.com/HostServer001/jee_mains_pyqs_data_base.git", repo_dir):
+        return []
+
+    records: list[QuestionRecord] = []
+
+    # 1. Try structured data files (JSON / JSONL / CSV / SQLite)
+    for file_path in sorted(repo_dir.rglob("*")):
+        if ".git" in file_path.parts or not file_path.is_file():
+            continue
+        suffix = file_path.suffix.lower()
+        rel_hint = str(file_path.relative_to(repo_dir))
+
+        try:
+            if suffix == ".json":
+                data = json.loads(file_path.read_text(encoding="utf-8", errors="ignore"))
+                for item, h in _iter_objects(data, rel_hint):
+                    rec = _record_from_generic_dict(item, "jee_main", "hs_jee", h)
+                    if rec:
+                        records.append(rec)
+            elif suffix == ".jsonl":
+                with file_path.open("r", encoding="utf-8", errors="ignore") as f:
+                    for line in f:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        obj = json.loads(line)
+                        for item, h in _iter_objects(obj, rel_hint):
+                            rec = _record_from_generic_dict(item, "jee_main", "hs_jee", h)
+                            if rec:
+                                records.append(rec)
+            elif suffix == ".csv":
+                with file_path.open("r", encoding="utf-8", errors="ignore") as f:
+                    for row in csv.DictReader(f):
+                        rec = _record_from_generic_dict(row, "jee_main", "hs_jee", rel_hint)
+                        if rec:
+                            records.append(rec)
+            elif suffix in {".db", ".sqlite", ".sqlite3"}:
+                conn = sqlite3.connect(f"file:{file_path}?mode=ro", uri=True)
+                conn.row_factory = sqlite3.Row
+                tables = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
+                for tbl in tables:
+                    try:
+                        for row in conn.execute(f'SELECT * FROM "{tbl}"').fetchall():
+                            rec = _record_from_generic_dict(dict(row), "jee_main", "hs_jee", f"{rel_hint}/{tbl}")
+                            if rec:
+                                records.append(rec)
+                    except sqlite3.Error:
+                        continue
+                conn.close()
+        except Exception as exc:
+            log.debug("Skipping %s in HostServer001 repo: %s", rel_hint, exc)
+
+    # 2. If structured files yielded nothing, try reading its DataBase/cache module
+    if not records:
+        sys.path.insert(0, str(repo_dir))
+        try:
+            db_py = repo_dir / "data_base.py"
+            if db_py.exists():
+                spec = importlib.util.spec_from_file_location("hs_data_base", db_py)
+                if spec and spec.loader:
+                    mod = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(mod)
+                    if hasattr(mod, "DataBase"):
+                        db_obj = mod.DataBase()
+                        for attr in ("chapters", "questions", "data"):
+                            if hasattr(db_obj, attr):
+                                for item, h in _iter_objects(getattr(db_obj, attr), attr):
+                                    rec = _record_from_generic_dict(item, "jee_main", "hs_jee", h)
+                                    if rec:
+                                        records.append(rec)
+            # Also inspect any pickle cache files if present (excluding embeddings)
+            if not records:
+                for pkl_path in repo_dir.rglob("*"):
+                    if ".git" in pkl_path.parts or not pkl_path.is_file():
+                        continue
+                    if "embed" in pkl_path.name.lower():
+                        continue
+                    if pkl_path.suffix.lower() in {".pkl", ".pickle"} or "databasechapters" in pkl_path.name.lower():
+                        try:
+                            with pkl_path.open("rb") as f:
+                                data = pickle.load(f)
+                            for item, h in _iter_objects(data, pkl_path.name):
+                                rec = _record_from_generic_dict(item, "jee_main", "hs_jee", h)
+                                if rec:
+                                    records.append(rec)
+                        except Exception as exc:
+                            log.debug("Pickle skip %s: %s", pkl_path.name, exc)
+        except Exception as exc:
+            log.warning("HostServer001 module/cache loader fallback failed: %s", exc)
+        finally:
+            if str(repo_dir) in sys.path:
+                sys.path.remove(str(repo_dir))
+
+    log.info("Source [HostServer001/jee_mains_pyqs_data_base] -> %d JEE Main questions", len(records))
+    return records
+
+
+# ---------------------------------------------------------------------------
+# Source 2: Samkarya/online-exam-questions
+# ---------------------------------------------------------------------------
+
+def _classify_samkarya_exam(label: str, rel_path: str) -> str | None:
+    combined = f"{label} {rel_path}".lower()
+    if "neet" in combined:
+        return "neet_ug"
+    if "jee" in combined:
+        return "jee_main"
+    if "cbse" in combined and ("10" in combined or "class x" in combined):
+        return "cbse_10"
+    if "cbse" in combined and ("12" in combined or "class xii" in combined):
+        return "cbse_12"
+    return None
+
+
+def load_samkarya_questions() -> list[QuestionRecord]:
+    repo_dir = REPOS_DIR / "online-exam-questions"
+    if not git_shallow_clone("https://github.com/Samkarya/online-exam-questions.git", repo_dir):
+        return []
+
+    candidate_files: list[tuple[str, str, Path]] = []  # (exam, label, path)
+    seen_paths: set[Path] = set()
+
+    config_path = repo_dir / "config.json"
+    if config_path.exists():
+        try:
+            config = json.loads(config_path.read_text(encoding="utf-8", errors="ignore"))
+
+            def walk_config(node: Any, ctx: str = "") -> None:
+                if isinstance(node, dict):
+                    path_val = node.get("path") or node.get("file") or node.get("url")
+                    label = str(node.get("name") or node.get("title") or ctx)
+                    if isinstance(path_val, str) and path_val.endswith(".json"):
+                        full = (repo_dir / path_val.lstrip("/")).resolve()
+                        exam = _classify_samkarya_exam(label, path_val)
+                        if exam and full.exists() and full not in seen_paths:
+                            seen_paths.add(full)
+                            candidate_files.append((exam, label, full))
+                    else:
+                        for k, v in node.items():
+                            if isinstance(v, str) and v.endswith(".json"):
+                                full = (repo_dir / v.lstrip("/")).resolve()
+                                exam = _classify_samkarya_exam(f"{ctx} {k}", v)
+                                if exam and full.exists() and full not in seen_paths:
+                                    seen_paths.add(full)
+                                    candidate_files.append((exam, f"{ctx} {k}", full))
+                            else:
+                                walk_config(v, f"{ctx} {k}")
+                elif isinstance(node, list):
+                    for item in node:
+                        walk_config(item, ctx)
+
+            walk_config(config)
+        except Exception as exc:
+            log.warning("Could not parse Samkarya config.json: %s", exc)
+
+    # Fallback scan for any JEE/NEET/CBSE json files missed by config
+    for json_path in sorted(repo_dir.rglob("*.json")):
+        if ".git" in json_path.parts or json_path.name == "config.json":
+            continue
+        resolved = json_path.resolve()
+        if resolved in seen_paths:
+            continue
+        rel = str(json_path.relative_to(repo_dir))
+        exam = _classify_samkarya_exam(json_path.stem, rel)
+        if exam:
+            seen_paths.add(resolved)
+            candidate_files.append((exam, rel, resolved))
+
+    records: list[QuestionRecord] = []
+    for exam, label, path in candidate_files:
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8", errors="ignore"))
+        except Exception as exc:
+            log.debug("Failed reading %s: %s", path, exc)
+            continue
+
+        year_hint = extract_year(label, extract_year(str(path), 0))
+        items = payload if isinstance(payload, list) else payload.get("questions", [])
+        if not isinstance(items, list):
+            continue
+
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            qtext = normalize_latex(item.get("question") or item.get("question_text") or "")
+            if len(qtext) < 8:
+                continue
+            opts = parse_options(item.get("options"))
+            ans = item.get("correctOption") or item.get("correct_option") or item.get("correct_answer") or ""
+            ans_str = str(ans).strip().upper() if isinstance(ans, str) else json.dumps(ans, ensure_ascii=False)
+            subject = normalize_subject(str(item.get("subject") or ""), exam)
+            chapter = normalize_chapter(str(item.get("topic") or item.get("chapter") or "General"))
+            year = extract_year(item.get("year"), fallback=year_hint)
+            marks = 4 if exam in {"jee_main", "neet_ug"} else 1
+            qid = stable_id("samkarya", exam, label, item.get("id", ""), qtext[:100])
+            sol_text = str(item.get("solution") or "")
+            marking_steps = parse_solution_steps(qid, sol_text, marks)
+
+            records.append(
+                QuestionRecord(
+                    id=qid,
+                    exam=exam,
+                    subject=subject,
+                    chapter=chapter,
+                    question_text=qtext,
+                    image_url="",
+                    options_json=json.dumps(opts, ensure_ascii=False) if opts else "",
+                    correct_answer=ans_str,
+                    year=year,
+                    marks=marks,
+                    qtype="MCQ" if opts else "SUBJECTIVE",
+                    marking_steps=marking_steps,
+                )
+            )
+
+    log.info("Source [Samkarya/online-exam-questions] -> %d questions across %d files", len(records), len(candidate_files))
+    return records
+
+
+# ---------------------------------------------------------------------------
+# Source 3: Hugging Face Reja1/jee-neet-benchmark
+# ---------------------------------------------------------------------------
+
+def load_hf_jee_neet_benchmark() -> list[QuestionRecord]:
+    try:
+        from datasets import load_dataset
+    except Exception as exc:
+        log.warning("datasets library unavailable: %s", exc)
+        return []
+
+    log.info("Loading Hugging Face dataset Reja1/jee-neet-benchmark ...")
+    try:
+        ds_dict = load_dataset("Reja1/jee-neet-benchmark")
+    except Exception as exc:
+        log.warning("Failed loading Reja1/jee-neet-benchmark: %s", exc)
+        return []
+
+    records: list[QuestionRecord] = []
+    img_count = 0
+
+    for split_name, ds in ds_dict.items():
+        for row in ds:
+            exam_name = str(row.get("exam_name") or "").upper()
+            if "NEET" in exam_name:
+                exam = "neet_ug"
+            elif "JEE" in exam_name:
+                # Benchmark contains JEE Advanced; store in jee_main pack tagged clearly in type
+                exam = "jee_main"
+            else:
+                continue
+
+            raw_qid = str(row.get("question_id") or "")
+            year = extract_year(row.get("exam_year"), 0)
+            subject = normalize_subject(str(row.get("subject") or ""), exam)
+            qtype = str(row.get("question_type") or "MCQ_SINGLE_CORRECT").upper()
+            paper_id = str(row.get("paper_id") or split_name)
+            if "ADVANCED" in exam_name and not qtype.startswith("ADV_"):
+                qtype = f"ADV_{qtype}"
+
+            ans_raw = row.get("correct_answer")
+            if isinstance(ans_raw, str):
+                try:
+                    parsed = json.loads(ans_raw)
+                    correct_answer = json.dumps(parsed, ensure_ascii=False)
+                except json.JSONDecodeError:
+                    correct_answer = ans_raw.strip()
+            else:
+                correct_answer = json.dumps(ans_raw, ensure_ascii=False) if ans_raw is not None else ""
+
+            qid = stable_id("hf_reja1", exam, raw_qid or paper_id, year, subject)
+
+            image_rel = ""
+            img_obj = row.get("image")
+            if img_obj is not None and isinstance(img_obj, Image.Image):
+                out_path = MEDIA_DIR / exam / f"{qid}.webp"
+                if save_image_as_webp(img_obj, out_path):
+                    image_rel = f"images/{qid}.webp"
+                    img_count += 1
+
+            # Visual benchmark questions have image content; include descriptive text for search & clustering
+            prompt_text = (
+                f"[{exam_name.replace('_', ' ')} {year or ''}] {subject} — "
+                f"Paper {paper_id}, Question {raw_qid} ({qtype.replace('_', ' ')}). "
+                f"See attached diagram image."
+            ).strip()
+
+            records.append(
+                QuestionRecord(
+                    id=qid,
+                    exam=exam,
+                    subject=subject,
+                    chapter=normalize_chapter(f"{subject} ({paper_id})" if paper_id else subject),
+                    question_text=clean_whitespace(prompt_text),
+                    image_url=image_rel,
+                    options_json="",
+                    correct_answer=correct_answer,
+                    year=year,
+                    marks=4,
+                    qtype=qtype,
+                )
+            )
+
+    log.info(
+        "Source [HuggingFace Reja1/jee-neet-benchmark] -> %d questions (%d WebP images)",
+        len(records),
+        img_count,
+    )
+    return records
+
+
+# ---------------------------------------------------------------------------
+# Source 4 & 5: Official CBSE & NTA PDF download + PyMuPDF extraction
+# ---------------------------------------------------------------------------
+
+def download_pdf(session: requests.Session, url: str, dest: Path) -> Path | None:
+    if dest.exists() and dest.stat().st_size > 1024:
+        return dest
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with session.get(url, timeout=45, stream=True) as resp:
+            if resp.status_code != 200:
+                log.debug("HTTP %d for %s", resp.status_code, url)
+                return None
+            ctype = resp.headers.get("Content-Type", "").lower()
+            if "pdf" not in ctype and not url.lower().endswith(".pdf"):
+                return None
+            with dest.open("wb") as f:
+                for chunk in resp.iter_content(chunk_size=65536):
+                    if chunk:
+                        f.write(chunk)
+        if dest.stat().st_size < 2048:
+            dest.unlink(missing_ok=True)
+            return None
+        return dest
+    except Exception as exc:
+        log.debug("PDF download failed (%s): %s", url, exc)
+        dest.unlink(missing_ok=True)
+        return None
+
+
+def extract_pdf_questions_and_media(
+    pdf_path: Path,
+    exam: str,
+    subject: str,
+    year: int,
+    is_marking_scheme: bool = False,
+) -> tuple[list[QuestionRecord], dict[int, list[MarkingStep]]]:
+    """
+    Extract text (with inline LaTeX normalization) and compressed WebP diagrams
+    from an official PDF using PyMuPDF.
+    """
+    questions: list[QuestionRecord] = []
+    ms_by_qnum: dict[int, list[MarkingStep]] = {}
+    full_pages: list[tuple[int, str]] = []
+    page_images: dict[int, list[str]] = defaultdict(list)
+
+    try:
+        doc = fitz.open(pdf_path)
+    except Exception as exc:
+        log.warning("PyMuPDF failed opening %s: %s", pdf_path.name, exc)
+        return questions, ms_by_qnum
+
+    try:
+        for page_idx, page in enumerate(doc):
+            page_text = page.get_text("text") or ""
+            full_pages.append((page_idx, page_text))
+
+            if is_marking_scheme:
+                continue
+
+            # Extract embedded diagrams/images on the page and compress to WebP
+            for img_idx, img_info in enumerate(page.get_images(full=True)):
+                xref = img_info[0]
+                try:
+                    extracted = doc.extract_image(xref)
+                    raw_bytes = extracted.get("image")
+                    if not raw_bytes:
+                        continue
+                    with Image.open(io.BytesIO(raw_bytes)) as pil_img:
+                        img_id = stable_id(f"{exam}_img", pdf_path.stem, page_idx, img_idx, xref)
+                        out_path = MEDIA_DIR / exam / f"{img_id}.webp"
+                        if save_image_as_webp(pil_img, out_path):
+                            page_images[page_idx].append(f"images/{img_id}.webp")
+                except Exception:
+                    continue
+    finally:
+        doc.close()
+
+    # Build combined text with page markers so diagrams map to their question's page
+    q_split_re = re.compile(
+        r"(?m)^(?:Q\.?\s*(\d{1,3})\s*[.):\-]|(\d{1,3})\s*[.)]\s+(?=[A-Z($]))"
+    )
+    opt_re = re.compile(
+        r"(?:^|\n|\s)\(?\s*([A-Da-d])\s*[\).]\s+(.*?)(?=(?:\s+\(?\s*[A-Da-d]\s*[\).]\s+)|$)",
+        flags=re.S,
+    )
+    marks_re = re.compile(r"[\[(]\s*(\d+)\s*(?:marks?|m)?\s*[\])]\s*$", flags=re.I)
+
+    combined_lines: list[tuple[int, str]] = []
+    for p_idx, p_txt in full_pages:
+        combined_lines.append((p_idx, f"\n[[PAGE:{p_idx}]]\n{p_txt}"))
+    full_text = "\n".join(chunk for _, chunk in combined_lines)
+
+    matches = list(q_split_re.finditer(full_text))
+    if not matches:
+        return questions, ms_by_qnum
+
+    for i, match in enumerate(matches):
+        qnum_str = match.group(1) or match.group(2)
+        if not qnum_str:
+            continue
+        qnum = int(qnum_str)
+        if qnum < 1 or qnum > 250:
+            continue
+
+        start = match.end()
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(full_text)
+        block = full_text[start:end]
+
+        page_tags = [int(p) for p in re.findall(r"\[\[PAGE:(\d+)\]\]", block)]
+        if not page_tags:
+            prev_pages = re.findall(r"\[\[PAGE:(\d+)\]\]", full_text[:match.start()])
+            page_tags = [int(prev_pages[-1])] if prev_pages else [0]
+        block = re.sub(r"\[\[PAGE:\d+\]\]", " ", block)
+        block = normalize_latex(block)
+        if len(block) < 18:
+            continue
+
+        # Parse trailing marks indicator (e.g., [3], (2 marks))
+        marks = 1
+        m_marks = marks_re.search(block)
+        if m_marks:
+            try:
+                val = int(m_marks.group(1))
+                if 1 <= val <= 10:
+                    marks = val
+            except ValueError:
+                pass
+            block = block[:m_marks.start()].strip()
+
+        if is_marking_scheme:
+            steps = parse_solution_steps(f"qnum_{qnum}", block, marks)
+            if steps:
+                ms_by_qnum[qnum] = steps
+            continue
+
+        # Separate MCQ options if (A)/(B)/(C)/(D) pattern is cleanly present
+        opts: dict[str, str] = {}
+        opt_matches = list(opt_re.finditer(block))
+        if len(opt_matches) >= 3:
+            labels_found = {m.group(1).upper() for m in opt_matches}
+            if {"A", "B", "C"}.issubset(labels_found):
+                first_opt_pos = opt_matches[0].start()
+                stem = block[:first_opt_pos].strip()
+                if len(stem) >= 12:
+                    for om in opt_matches:
+                        opts[om.group(1).upper()] = clean_whitespace(om.group(2))
+                    block = stem
+
+        img_rel = ""
+        for p_idx in page_tags:
+            if page_images.get(p_idx):
+                img_rel = page_images[p_idx].pop(0)
+                break
+
+        qid = stable_id(f"{exam}_pdf", pdf_path.stem, year, qnum, block[:100])
+        qtype = "MCQ" if opts else ("SA" if marks <= 3 else "LA")
+
+        questions.append(
+            QuestionRecord(
+                id=qid,
+                exam=exam,
+                subject=subject,
+                chapter=subject,  # Official SQPs span full syllabus; clustered per subject
+                question_text=block[:3000],
+                image_url=img_rel,
+                options_json=json.dumps(opts, ensure_ascii=False) if opts else "",
+                correct_answer="",
+                year=year,
+                marks=marks,
+                qtype=qtype,
+            )
+        )
+
+    return questions, ms_by_qnum
+
+
+def _match_cbse_subject(raw_label: str) -> str | None:
+    low = clean_whitespace(raw_label).lower()
+    for key, canonical in CBSE_ALLOWED_SUBJECTS.items():
+        if key in low:
+            return canonical
+    return None
+
+
+def scrape_cbse_pdfs(session: requests.Session) -> list[QuestionRecord]:
+    all_records: list[QuestionRecord] = []
+
+    for exam, pages in CBSE_SQP_PAGES.items():
+        downloaded_count = 0
+        for year, page_url in pages:
+            if downloaded_count >= MAX_PDFS_PER_EXAM:
+                break
+            log.info("Checking CBSE %s SQP index (%d): %s", exam, year, page_url)
+            try:
+                resp = session.get(page_url, timeout=30)
+                if resp.status_code != 200:
+                    log.warning("CBSE page returned HTTP %d: %s", resp.status_code, page_url)
+                    continue
+            except Exception as exc:
+                log.warning("Could not fetch CBSE page %s: %s", page_url, exc)
+                continue
+
+            soup = BeautifulSoup(resp.text, "lxml")
+            for row in soup.find_all("tr"):
+                if downloaded_count >= MAX_PDFS_PER_EXAM:
+                    break
+                cells = row.find_all("td")
+                if len(cells) < 2:
+                    continue
+                subject = _match_cbse_subject(cells[0].get_text(" ", strip=True))
+                if not subject:
+                    continue
+
+                sqp_url = ""
+                ms_url = ""
+                for a_tag in row.find_all("a", href=True):
+                    href = urljoin(page_url, a_tag["href"].strip())
+                    text_low = a_tag.get_text(" ", strip=True).lower()
+                    if not href.lower().endswith(".pdf"):
+                        continue
+                    if "ms" in text_low or "marking" in text_low or "ms." in href.lower():
+                        ms_url = href
+                    elif "sqp" in text_low or "sample" in text_low or "sqp" in href.lower():
+                        sqp_url = href
+
+                if not sqp_url:
+                    continue
+
+                sqp_name = Path(urlparse(sqp_url).path).name or f"{exam}_{subject}_{year}_sqp.pdf"
+                sqp_path = download_pdf(session, sqp_url, PDF_DIR / exam / f"{year}_{sqp_name}")
+                if not sqp_path:
+                    continue
+                downloaded_count += 1
+
+                qs, _ = extract_pdf_questions_and_media(sqp_path, exam, subject, year, is_marking_scheme=False)
+
+                ms_map: dict[int, list[MarkingStep]] = {}
+                if ms_url:
+                    ms_name = Path(urlparse(ms_url).path).name or f"{exam}_{subject}_{year}_ms.pdf"
+                    ms_path = download_pdf(session, ms_url, PDF_DIR / exam / f"{year}_{ms_name}")
+                    if ms_path:
+                        _, ms_map = extract_pdf_questions_and_media(ms_path, exam, subject, year, is_marking_scheme=True)
+
+                # Attach parsed marking scheme steps to corresponding question order
+                for idx, q in enumerate(qs, start=1):
+                    if idx in ms_map:
+                        q.marking_steps = [
+                            MarkingStep(
+                                question_id=q.id,
+                                step_number=s.step_number,
+                                step_text=s.step_text,
+                                marks_allocated=s.marks_allocated,
+                            )
+                            for s in ms_map[idx]
+                        ]
+                all_records.extend(qs)
+
+        log.info("Source [Official CBSE %s PDFs] -> %d questions (%d PDFs)", exam, sum(1 for r in all_records if r.exam == exam), downloaded_count)
+
+    return all_records
+
+
+def scrape_nta_pdfs(session: requests.Session) -> list[QuestionRecord]:
+    """Best-effort downloader for publicly linked official NTA exam PDFs."""
+    targets = [
+        ("jee_main", "Physics & Chemistry & Mathematics", "https://jeemain.nta.nic.in/"),
+        ("neet_ug", "Physics & Chemistry & Biology", "https://neet.nta.nic.in/"),
+        ("jee_main", "General", "https://nta.ac.in/Downloads"),
+    ]
+    records: list[QuestionRecord] = []
+    counts: Counter[str] = Counter()
+
+    for exam, default_subject, url in targets:
+        if counts[exam] >= MAX_NTA_PDFS_PER_EXAM:
+            continue
+        try:
+            resp = session.get(url, timeout=25)
+            if resp.status_code != 200:
+                log.info("NTA portal %s returned HTTP %d (skipping)", url, resp.status_code)
+                continue
+        except Exception as exc:
+            log.info("NTA portal %s unreachable from runner (%s) — continuing with other sources", url, exc)
+            continue
+
+        soup = BeautifulSoup(resp.text, "lxml")
+        for a_tag in soup.find_all("a", href=True):
+            if counts[exam] >= MAX_NTA_PDFS_PER_EXAM:
+                break
+            href = urljoin(url, a_tag["href"].strip())
+            label = a_tag.get_text(" ", strip=True).lower()
+            if not href.lower().endswith(".pdf"):
+                continue
+            if not any(kw in label or kw in href.lower() for kw in ("question paper", "paper", "booklet", "pyq")):
+                continue
+            if any(skip in label for skip in ("admit", "notice", "bulletin", "syllabus", "schedule", "result", "press")):
+                continue
+
+            year = extract_year(f"{label} {href}", 0)
+            fname = Path(urlparse(href).path).name or f"{exam}_{counts[exam]}.pdf"
+            pdf_path = download_pdf(session, href, PDF_DIR / f"nta_{exam}" / fname)
+            if not pdf_path:
+                continue
+            counts[exam] += 1
+            qs, _ = extract_pdf_questions_and_media(
+                pdf_path,
+                exam=exam,
+                subject=default_subject.split("&")[0].strip(),
+                year=year,
+                is_marking_scheme=False,
+            )
+            records.extend(qs)
+
+    log.info("Source [Official NTA PDFs] -> %d questions (JEE=%d, NEET=%d)", len(records), counts["jee_main"], counts["neet_ug"])
+    return records
+
+
+# ---------------------------------------------------------------------------
+# Deduplication & Semantic Clustering
+# ---------------------------------------------------------------------------
+
+def deduplicate_questions(records: list[QuestionRecord]) -> list[QuestionRecord]:
+    seen_sig: set[str] = set()
+    unique: list[QuestionRecord] = []
+    for rec in records:
+        norm_text = re.sub(r"\W+", "", rec.question_text.lower())[:240]
+        if len(norm_text) < 10 and not rec.image_url:
+            continue
+        sig = f"{rec.exam}|{rec.year}|{norm_text}|{rec.image_url}"
+        if sig in seen_sig:
+            continue
+        seen_sig.add(sig)
+        unique.append(rec)
+    return unique
+
+
+class UnionFind:
+    def __init__(self, n: int) -> None:
+        self.parent = list(range(n))
+        self.rank = [0] * n
+
+    def find(self, x: int) -> int:
+        while self.parent[x] != x:
+            self.parent[x] = self.parent[self.parent[x]]
+            x = self.parent[x]
+        return x
+
+    def union(self, a: int, b: int) -> None:
+        ra, rb = self.find(a), self.find(b)
+        if ra == rb:
+            return
+        if self.rank[ra] < self.rank[rb]:
+            self.parent[ra] = rb
+        elif self.rank[ra] > self.rank[rb]:
+            self.parent[rb] = ra
+        else:
+            self.parent[rb] = ra
+            self.rank[ra] += 1
+
+
+def derive_concept_name(texts: list[str], fallback_chapter: str) -> str:
+    """Derive a concise readable concept label from a cluster of question texts."""
+    cleaned_words: list[str] = []
+    for txt in texts[:15]:
+        no_latex = re.sub(r"\$[^$]*\$", " ", txt)
+        no_tags = re.sub(r"\[[^\]]*\]", " ", no_latex)
+        tokens = re.findall(r"[A-Za-z]{3,}", no_tags.lower())
+        cleaned_words.extend(t for t in tokens if t not in STOPWORDS)
+    if not cleaned_words:
+        return fallback_chapter
+    top = [word.title() for word, _ in Counter(cleaned_words).most_common(4)]
+    return " · ".join(top) if top else fallback_chapter
+
+
+def cluster_and_analyze(records_by_exam: dict[str, list[QuestionRecord]]) -> dict[str, list[ConceptAnalytics]]:
+    """
+    Embed questions per (exam, subject, chapter) using BAAI/bge-small-en-v1.5
+    and cluster semantically similar questions with cosine similarity > 0.82.
+    """
+    from sentence_transformers import SentenceTransformer
+
+    total_q = sum(len(v) for v in records_by_exam.values())
+    if total_q == 0:
+        return {exam: [] for exam in PACK_META}
+
+    log.info("Loading embedding model %s on CPU ...", EMBEDDING_MODEL)
+    model = SentenceTransformer(EMBEDDING_MODEL, device="cpu")
+
+    analytics_by_exam: dict[str, list[ConceptAnalytics]] = {}
+
+    for exam, records in records_by_exam.items():
+        if not records:
+            analytics_by_exam[exam] = []
+            continue
+
+        all_exam_years = sorted({r.year for r in records if r.year > 0})
+        year_span = max(len(all_exam_years), 1)
+
+        groups: dict[tuple[str, str], list[int]] = defaultdict(list)
+        for idx, rec in enumerate(records):
+            groups[(rec.subject, rec.chapter)].append(idx)
+
+        log.info("Clustering %s: %d questions across %d (subject, chapter) groups", exam, len(records), len(groups))
+        analytics_list: list[ConceptAnalytics] = []
+
+        for (subject, chapter), indices in groups.items():
+            n = len(indices)
+            if n == 1:
+                rec = records[indices[0]]
+                cid = stable_id(f"{exam}_c", subject, chapter, rec.id)
+                years = [rec.year] if rec.year > 0 else []
+                cname = derive_concept_name([rec.question_text], chapter)
+                years_json = json.dumps(years)
+                prob = round(min(1.0, len(years) / year_span), 4) if years else 0.0
+
+                rec.concept_cluster_id = cid
+                rec.concept_name = cname
+                rec.repeat_count = 1
+                rec.years_asked = years_json
+
+                analytics_list.append(
+                    ConceptAnalytics(
+                        concept_cluster_id=cid,
+                        subject=subject,
+                        chapter=chapter,
+                        concept_name=cname,
+                        total_repeats=1,
+                        years_list=years_json,
+                        repetition_probability=prob,
+                    )
+                )
+                continue
+
+            # Embed normalized question texts for this chapter
+            texts = [records[i].question_text[:512] for i in indices]
+            embeddings = model.encode(
+                texts,
+                batch_size=EMBED_BATCH_SIZE,
+                normalize_embeddings=True,
+                show_progress_bar=False,
+                convert_to_numpy=True,
+            ).astype(np.float32, copy=False)
+
+            # Chunked cosine similarity matrix multiplication (bounded RAM)
+            uf = UnionFind(n)
+            for start in range(0, n, SIM_CHUNK_SIZE):
+                end = min(start + SIM_CHUNK_SIZE, n)
+                # Compute similarity against [start:n] to only check upper triangle
+                sim_block = embeddings[start:end] @ embeddings[start:n].T
+                rows, cols = np.where(sim_block > SIMILARITY_THRESHOLD)
+                for r_off, c_off in zip(rows.tolist(), cols.tolist()):
+                    i_local = start + r_off
+                    j_local = start + c_off
+                    if j_local > i_local:
+                        uf.union(i_local, j_local)
+
+            clusters: dict[int, list[int]] = defaultdict(list)
+            for local_idx in range(n):
+                clusters[uf.find(local_idx)].append(indices[local_idx])
+
+            for member_indices in clusters.values():
+                members = [records[i] for i in member_indices]
+                member_years = sorted({m.year for m in members if m.year > 0})
+                years_json = json.dumps(member_years)
+                total_repeats = len(members)
+                concept_name = derive_concept_name([m.question_text for m in members], chapter)
+
+                seed_ids = sorted(m.id for m in members)
+                cluster_id = stable_id(f"{exam}_c", subject, chapter, seed_ids[0])
+
+                # Probability reflects recurrence ratio across distinct observed exam years
+                distinct_year_ratio = (len(member_years) / year_span) if member_years else (1.0 / year_span)
+                rep_prob = round(min(1.0, distinct_year_ratio), 4)
+
+                for m in members:
+                    m.concept_cluster_id = cluster_id
+                    m.concept_name = concept_name
+                    m.repeat_count = total_repeats
+                    m.years_asked = years_json
+
+                analytics_list.append(
+                    ConceptAnalytics(
+                        concept_cluster_id=cluster_id,
+                        subject=subject,
+                        chapter=chapter,
+                        concept_name=concept_name,
+                        total_repeats=total_repeats,
+                        years_list=years_json,
+                        repetition_probability=rep_prob,
+                    )
+                )
+
+        analytics_by_exam[exam] = analytics_list
+        multi_clusters = sum(1 for a in analytics_list if a.total_repeats > 1)
+        log.info("  -> %s: %d concept clusters (%d with repeats > 1)", exam, len(analytics_list), multi_clusters)
+
+    return analytics_by_exam
+
+
+# ---------------------------------------------------------------------------
+# SQLite Packaging & Manifest Generation
+# ---------------------------------------------------------------------------
+
+def build_pack_zip(
+    exam: str,
+    records: list[QuestionRecord],
+    analytics: list[ConceptAnalytics],
+) -> dict[str, Any]:
+    BUILD_DIR.mkdir(parents=True, exist_ok=True)
+    db_path = BUILD_DIR / f"{exam}.db"
+    if db_path.exists():
+        db_path.unlink()
+
+    schema_sql = SCHEMA_PATH.read_text(encoding="utf-8")
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.executescript(schema_sql)
+
+        conn.executemany(
+            """
+            INSERT OR REPLACE INTO questions (
+                id, exam, subject, chapter, question_text, image_url,
+                options_json, correct_answer, year, marks, type,
+                concept_name, concept_cluster_id, repeat_count, years_asked
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    r.id,
+                    r.exam,
+                    r.subject,
+                    r.chapter,
+                    r.question_text,
+                    r.image_url,
+                    r.options_json,
+                    r.correct_answer,
+                    r.year,
+                    r.marks,
+                    r.qtype,
+                    r.concept_name,
+                    r.concept_cluster_id,
+                    r.repeat_count,
+                    r.years_asked,
+                )
+                for r in records
+            ],
+        )
+
+        ms_rows = [
+            (s.question_id, s.step_number, s.step_text, s.marks_allocated)
+            for r in records
+            for s in r.marking_steps
+        ]
+        if ms_rows:
+            conn.executemany(
+                """
+                INSERT INTO marking_schemes (
+                    question_id, step_number, step_text, marks_allocated
+                ) VALUES (?, ?, ?, ?)
+                """,
+                ms_rows,
+            )
+
+        conn.executemany(
+            """
+            INSERT OR REPLACE INTO concept_analytics (
+                concept_cluster_id, subject, chapter, concept_name,
+                total_repeats, years_list, repetition_probability
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    a.concept_cluster_id,
+                    a.subject,
+                    a.chapter,
+                    a.concept_name,
+                    a.total_repeats,
+                    a.years_list,
+                    a.repetition_probability,
+                )
+                for a in analytics
+            ],
+        )
+
+        conn.commit()
+        conn.execute("ANALYZE;")
+        conn.execute("VACUUM;")
+    finally:
+        conn.close()
+
+    filename = PACK_META[exam]["filename"]
+    zip_path = ROOT_DIR / filename
+    if zip_path.exists():
+        zip_path.unlink()
+
+    image_count = 0
+    referenced_images = sorted({r.image_url for r in records if r.image_url})
+
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+        zf.write(db_path, arcname=f"{exam}.db")
+        for img_rel in referenced_images:
+            local_img = MEDIA_DIR / exam / Path(img_rel).name
+            if local_img.exists():
+                zf.write(local_img, arcname=img_rel)
+                image_count += 1
+
+    size_bytes = zip_path.stat().st_size
+    checksum = sha256_file(zip_path)
+    download_url = f"{RELEASE_BASE_URL}/{filename}"
+
+    log.info(
+        "Packaged %s: %d questions, %d marking steps, %d clusters, %d WebP images -> %.2f MB",
+        filename,
+        len(records),
+        len(ms_rows),
+        len(analytics),
+        image_count,
+        size_bytes / (1024 * 1024),
+    )
+
+    return {
+        "id": exam,
+        "name": PACK_META[exam]["name"],
+        "filename": filename,
+        "download_url": download_url,
+        "size_bytes": size_bytes,
+        "sha256": checksum,
+        "schema_version": SCHEMA_VERSION,
+        "question_count": len(records),
+        "marking_scheme_count": len(ms_rows),
+        "concept_cluster_count": len(analytics),
+        "image_count": image_count,
+    }
+
+
+def write_manifest(packs: list[dict[str, Any]]) -> Path:
+    manifest = {
+        "version": VERSION,
+        "last_updated": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "repository": f"https://github.com/{REPO_OWNER}/{REPO_NAME}",
+        "embedding_model": EMBEDDING_MODEL,
+        "similarity_threshold": SIMILARITY_THRESHOLD,
+        "packs": packs,
+    }
+    manifest_path = ROOT_DIR / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    log.info("Generated %s", manifest_path)
+    return manifest_path
+
+
+# ---------------------------------------------------------------------------
+# Entrypoint
+# ---------------------------------------------------------------------------
+
+def main() -> int:
+    log.info("=== Fokused PYQ Builder (%s) ===", VERSION)
+    for d in (WORK_DIR, REPOS_DIR, PDF_DIR, MEDIA_DIR, BUILD_DIR):
+        d.mkdir(parents=True, exist_ok=True)
+
+    session = make_http_session()
+    collected: list[QuestionRecord] = []
+
+    # 1. Open structured datasets
+    collected.extend(load_hostserver_jee_main())
+    collected.extend(load_samkarya_questions())
+    collected.extend(load_hf_jee_neet_benchmark())
+
+    # 2. Official PDF downloads & PyMuPDF extraction
+    collected.extend(scrape_cbse_pdfs(session))
+    collected.extend(scrape_nta_pdfs(session))
+
+    # 3. Deduplicate & partition by exam pack
+    unique = deduplicate_questions(collected)
+    log.info("Total collected: %d | After deduplication: %d", len(collected), len(unique))
+
+    records_by_exam: dict[str, list[QuestionRecord]] = {exam: [] for exam in PACK_META}
+    for rec in unique:
+        if rec.exam in records_by_exam:
+            records_by_exam[rec.exam].append(rec)
+
+    for exam, items in records_by_exam.items():
+        if not items:
+            log.warning("Exam pack '%s' has 0 questions — emitting empty schema-compliant database.", exam)
+
+    # 4. Semantic clustering & repetition analytics
+    analytics_by_exam = cluster_and_analyze(records_by_exam)
+
+    # 5. Build 4 compressed SQLite databases + manifest.json
+    packs_meta: list[dict[str, Any]] = []
+    for exam in PACK_META:
+        packs_meta.append(build_pack_zip(exam, records_by_exam[exam], analytics_by_exam[exam]))
+
+    write_manifest(packs_meta)
+
+    # Clean up uncompressed intermediates
+    shutil.rmtree(BUILD_DIR, ignore_errors=True)
+    log.info("=== Build complete ===")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

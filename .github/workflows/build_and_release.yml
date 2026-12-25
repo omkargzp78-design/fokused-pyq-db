@@ -1,0 +1,75 @@
+name: Build and Release PYQ Databases
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "GitHub Release tag to create or update"
+        required: false
+        default: "v1.4.0"
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  PYTHONUNBUFFERED: "1"
+  TOKENIZERS_PARALLELISM: "false"
+  HF_HOME: ${{ github.workspace }}/_tmp/hf_cache
+
+jobs:
+  build-and-release:
+    name: Build SQLite PYQ Packs & Publish Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies (CPU PyTorch)
+        run: |
+          python -m pip install --upgrade pip
+          pip install torch==2.6.0 --index-url https://download.pytorch.org/whl/cpu
+          pip install -r requirements.txt
+
+      - name: Build SQLite PYQ databases and manifest.json
+        env:
+          RELEASE_VERSION: ${{ github.event.inputs.release_tag || 'v1.4.0' }}
+        run: python builder.py
+
+      - name: Verify generated release artifacts
+        run: |
+          ls -lh cbse_10.db.zip cbse_12.db.zip jee_main.db.zip neet_ug.db.zip manifest.json
+          cat manifest.json
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.inputs.release_tag || 'v1.4.0' }}
+        run: |
+          ASSETS=(
+            cbse_10.db.zip
+            cbse_12.db.zip
+            jee_main.db.zip
+            neet_ug.db.zip
+            manifest.json
+          )
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists — replacing assets with --clobber..."
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber
+          else
+            echo "Creating release $TAG and uploading assets..."
+            gh release create "$TAG" "${ASSETS[@]}" \
+              --title "Fokused PYQ Databases ($TAG)" \
+              --notes "Automated offline SQLite PYQ databases (CBSE Class 10, CBSE Class 12, JEE Main, NEET UG) with semantic concept clustering (BAAI/bge-small-en-v1.5, cosine > 0.82), WebP diagram assets, and repetition analytics." \
+              --latest
+          fi

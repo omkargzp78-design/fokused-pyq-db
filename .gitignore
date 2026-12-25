@@ -1,0 +1,37 @@
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Generated SQLite databases, archives & manifest
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.zip
+manifest.json
+
+# Temporary download, extraction & ML cache directories
+_tmp/
+tmp/
+downloads/
+raw_data/
+pdfs/
+media/
+cache/
+build/
+dist/
+.hf_cache/
+
+# OS / IDE noise
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
