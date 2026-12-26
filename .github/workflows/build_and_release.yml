@@ -4,14 +4,14 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "New GitHub Release tag to publish (keeps v2.0.0 & v2.1.0 intact)"
+        description: "New GitHub Release tag to publish (keeps v2.0.0–v2.3.0 intact)"
         required: false
-        default: "v2.2.0"
+        default: "v2.3.1"
         type: string
       target_pack:
-        description: "Which pack(s) to rebuild (untouched packs carry forward from v2.1.0)"
+        description: "Which pack(s) to rebuild (default: all for full QA-gated rebuild)"
         required: false
-        default: "jee_and_neet"
+        default: "all"
         type: choice
         options:
           - jee_and_neet
@@ -82,8 +82,11 @@ jobs:
 
       - name: Build ${{ matrix.pack }} SQLite pack
         env:
-          RELEASE_VERSION: ${{ github.event.inputs.release_tag || 'v2.2.0' }}
+          RELEASE_VERSION: ${{ github.event.inputs.release_tag || 'v2.3.1' }}
         run: python builder.py --pack "${{ matrix.pack }}"
+
+      - name: Run QA Gate on ${{ matrix.pack }}
+        run: python qa_gate.py "${{ matrix.pack }}.db.zip"
 
       - name: Verify pack artifacts
         run: |
@@ -125,8 +128,8 @@ jobs:
       - name: Assemble all 4 packs & build unified manifest.json
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.event.inputs.release_tag || 'v2.2.0' }}
-          BASE_TAG: "v2.1.0"
+          TAG: ${{ github.event.inputs.release_tag || 'v2.3.1' }}
+          BASE_TAG: "v2.2.0"
           REPO: ${{ github.repository }}
         run: |
           mkdir -p _release
@@ -202,16 +205,19 @@ jobs:
           print(out_path.read_text(encoding="utf-8"))
           PY
 
+      - name: Run Automated QA Gate (blocks release on failure)
+        run: python qa_gate.py _release
+
       - name: Verify final release assets
         run: ls -lh _release/cbse_10.db.zip _release/cbse_12.db.zip _release/jee_main.db.zip _release/neet_ug.db.zip _release/manifest.json
 
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.event.inputs.release_tag || 'v2.2.0' }}
+          TAG: ${{ github.event.inputs.release_tag || 'v2.3.1' }}
         run: |
-          if [ "$TAG" = "v2.0.0" ] || [ "$TAG" = "v2.1.0" ]; then
-            echo "ERROR: Refusing to overwrite $TAG — please use a new release tag (e.g. v2.2.0)."
+          if [ "$TAG" = "v2.0.0" ] || [ "$TAG" = "v2.1.0" ] || [ "$TAG" = "v2.2.0" ] || [ "$TAG" = "v2.3.0" ]; then
+            echo "ERROR: Refusing to overwrite $TAG — please use a new release tag (e.g. v2.3.1)."
             exit 1
           fi
 
@@ -230,6 +236,6 @@ jobs:
             echo "Creating brand-new release $TAG..."
             gh release create "$TAG" "${ASSETS[@]}" \
               --title "Fokused PYQ Databases ($TAG)" \
-              --notes "v2.2.0 offline SQLite PYQ databases (schema_version: 2). Fixes catchshubham/neet-dataset direct parquet/json loader (+5,610 NEET Qs + solutions), switches eQOURSE mirror to soughed/jee-main-questions (fallback Hahho1), adds dynamic CK0607 2025 schema inspection, replaces HostServer001 importlib fallback with safe AST parsing, and skips gated Nalanda without HF_TOKEN. Untouched cbse_10 & cbse_12 carry forward cleanly from v2.1.0." \
+              --notes "v2.3.1 QA-gated offline SQLite PYQ databases (schema_version: 2). Strict English-only purge, Kruti Dev & P.T.O./footer stripping, QR/margin image filtering, strict bbox + figure-reference 1-to-1 diagram ownership, canonical NCERT/NTA syllabus chapter normalization (subject-locked bge-small-en-v1.5 fallback with confidence margin), JEEBench tagged practice coverage, and automated qa_gate.py blocking release on any regression." \
               --latest
           fi

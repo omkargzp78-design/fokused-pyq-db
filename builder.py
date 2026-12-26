@@ -64,7 +64,7 @@ from urllib3.util.retry import Retry
 
 REPO_OWNER = "omkargzp78-design"
 REPO_NAME = "fokused-pyq-db"
-VERSION = os.environ.get("RELEASE_VERSION", "v2.2.0").strip() or "v2.2.0"
+VERSION = os.environ.get("RELEASE_VERSION", "v2.3.1").strip() or "v2.3.1"
 RELEASE_BASE_URL = f"https://github.com/{REPO_OWNER}/{REPO_NAME}/releases/download/{VERSION}"
 
 SCHEMA_VERSION = 2
@@ -322,7 +322,191 @@ CBSE_MS_TIME_BUDGET_SEC = 20 * 60       # Hard 20-minute budget on CBSE Marking 
 CBSE_QP_TIME_BUDGET_SEC = 25 * 60       # Hard 25-minute budget on CBSE Board Question Papers
 CBSE_DOWNLOAD_WORKERS = 6               # Concurrent PDF/ZIP downloads
 
-# v2.1.0 NTA PDF & Diagram Auto-Crop guardrails
+# v2.3.1 strict data-purity regexes & canonical syllabus references
+DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
+GLYPH_BOX_RUN_RE = re.compile(r"[■□\ufffd]{3,}")
+KRUTI_DEV_RE = re.compile(r"(?:;fn\s*o\\?`?Uk|ds\s+fcUnq|js\[kk|rFkk|djrh|o\s+ml\s+mRdsUærk,sa)", re.I)
+FOOTER_JUNK_RE = re.compile(
+    r"(?:\bP\.?\s*T\.?\s*O\.?\b|~~\{\}|\b\d{4}-\d{1,2}\b|\b\d{1,3}\([A-Z]\)/\d{1,2}\b|\b\d{1,3}/\d{1,2}/\d{1,2}\b|\b\d{1,2}\s*\*)",
+    re.I,
+)
+SECTION_HEADER_RE = re.compile(r"(?:^|\n|\s)(?:SECTION\s+[A-D]|खण्ड\s*[क-घ])\b", re.I)
+FIGURE_REF_RE = re.compile(
+    r"\b(?:figure|fig\.?|diagram|graph|circuit|shown|given\s+below|adjacent|ray\s+diagram)\b",
+    re.I,
+)
+GENERIC_CHAPTER_RE = re.compile(
+    r"^(?:general|misc(?:ellaneous)?|unknown|none|null|n/a|biology|physics|chemistry|mathematics|science|social science|english)"
+    r"(?:\s*\([^)]*\))?$",
+    re.I,
+)
+CHAPTER_PREFIX_RE = re.compile(r"^(?:chapter|unit|ch\.?)\s*\d+\s*[:.\-–]\s*", re.I)
+MULTI_Q_NUM_RE = re.compile(r"(?:^|\s)\d{1,2}\.\s+[A-Z]")
+
+MAX_QUESTION_LEN = 1800
+
+# Explicit alias map -> NCERT/NTA canonical chapter names (subject-locked)
+CANONICAL_CHAPTER_ALIASES: dict[str, tuple[str, str]] = {
+    # Mathematics
+    "limits": ("Mathematics", "Limits, Continuity & Differentiability"),
+    "limits, continuity and derivability": ("Mathematics", "Limits, Continuity & Differentiability"),
+    "limits and continuity": ("Mathematics", "Limits, Continuity & Differentiability"),
+    "continuity and differentiability": ("Mathematics", "Limits, Continuity & Differentiability"),
+    "differentiation": ("Mathematics", "Limits, Continuity & Differentiability"),
+    "definite integration": ("Mathematics", "Integral Calculus"),
+    "indefinite integration": ("Mathematics", "Integral Calculus"),
+    "integrals": ("Mathematics", "Integral Calculus"),
+    "definite integrals": ("Mathematics", "Integral Calculus"),
+    "application of integrals": ("Mathematics", "Integral Calculus"),
+    "matrix and determinant": ("Mathematics", "Matrices & Determinants"),
+    "matrices and determinants": ("Mathematics", "Matrices & Determinants"),
+    "matrices": ("Mathematics", "Matrices & Determinants"),
+    "determinants": ("Mathematics", "Matrices & Determinants"),
+    "differential equation": ("Mathematics", "Differential Equations"),
+    "differential equations": ("Mathematics", "Differential Equations"),
+    "vector algebra": ("Mathematics", "Vectors & 3D Geometry"),
+    "three dimensional geometry": ("Mathematics", "Vectors & 3D Geometry"),
+    "vectors and 3d": ("Mathematics", "Vectors & 3D Geometry"),
+    "probability": ("Mathematics", "Probability & Statistics"),
+    "statistics": ("Mathematics", "Probability & Statistics"),
+    "complex numbers": ("Mathematics", "Complex Numbers & Quadratic Equations"),
+    "quadratic equations": ("Mathematics", "Complex Numbers & Quadratic Equations"),
+    "sequences and series": ("Mathematics", "Sequences & Series"),
+    "permutations and combinations": ("Mathematics", "Permutations & Combinations"),
+    "binomial theorem": ("Mathematics", "Binomial Theorem"),
+    "straight lines": ("Mathematics", "Coordinate Geometry"),
+    "circles": ("Mathematics", "Coordinate Geometry"),
+    "conic sections": ("Mathematics", "Coordinate Geometry"),
+    "trigonometric functions": ("Mathematics", "Trigonometry"),
+    "inverse trigonometric functions": ("Mathematics", "Trigonometry"),
+    # Physics
+    "ray optics": ("Physics", "Ray Optics & Optical Instruments"),
+    "ray optics and optical instruments": ("Physics", "Ray Optics & Optical Instruments"),
+    "wave optics": ("Physics", "Wave Optics"),
+    "optics": ("Physics", "Ray Optics & Optical Instruments"),
+    "electrostatics": ("Physics", "Electrostatics"),
+    "electric charges and fields": ("Physics", "Electrostatics"),
+    "electrostatic potential and capacitance": ("Physics", "Electrostatics"),
+    "current electricity": ("Physics", "Current Electricity"),
+    "moving charges and magnetism": ("Physics", "Magnetism & Moving Charges"),
+    "magnetism and matter": ("Physics", "Magnetism & Moving Charges"),
+    "electromagnetic induction": ("Physics", "EMI & Alternating Current"),
+    "alternating current": ("Physics", "EMI & Alternating Current"),
+    "electromagnetic waves": ("Physics", "Electromagnetic Waves"),
+    "dual nature of radiation and matter": ("Physics", "Modern Physics"),
+    "atoms": ("Physics", "Modern Physics"),
+    "nuclei": ("Physics", "Modern Physics"),
+    "semiconductor electronics": ("Physics", "Semiconductors & Logic Gates"),
+    "thermodynamics": ("Physics", "Thermodynamics & KTG"),
+    "kinetic theory": ("Physics", "Thermodynamics & KTG"),
+    "laws of motion": ("Physics", "Laws of Motion"),
+    "work energy and power": ("Physics", "Work, Energy & Power"),
+    "gravitation": ("Physics", "Gravitation"),
+    "rotational motion": ("Physics", "Rotational Motion"),
+    "oscillations": ("Physics", "Oscillations & Waves"),
+    "waves": ("Physics", "Oscillations & Waves"),
+    # Chemistry
+    "chemical bonding": ("Chemistry", "Chemical Bonding & Molecular Structure"),
+    "chemical bonding and molecular structure": ("Chemistry", "Chemical Bonding & Molecular Structure"),
+    "chemical kinetics": ("Chemistry", "Chemical Kinetics"),
+    "electrochemistry": ("Chemistry", "Electrochemistry"),
+    "solutions": ("Chemistry", "Solutions"),
+    "equilibrium": ("Chemistry", "Equilibrium"),
+    "chemical thermodynamics": ("Chemistry", "Chemical Thermodynamics"),
+    "coordination compounds": ("Chemistry", "Coordination Compounds"),
+    "d and f block elements": ("Chemistry", "d- & f-Block Elements"),
+    "p block elements": ("Chemistry", "p-Block Elements"),
+    "aldehydes ketones and carboxylic acids": ("Chemistry", "Carbonyl Compounds"),
+    "haloalkanes and haloarenes": ("Chemistry", "Haloalkanes & Haloarenes"),
+    "alcohols phenols and ethers": ("Chemistry", "Alcohols, Phenols & Ethers"),
+    "amines": ("Chemistry", "Amines"),
+    "biomolecules": ("Chemistry", "Biomolecules"),
+    # Biology
+    "animal kingdom": ("Biology", "Animal Kingdom"),
+    "plant kingdom": ("Biology", "Plant Kingdom"),
+    "biological classification": ("Biology", "Biological Classification"),
+    "cell the unit of life": ("Biology", "Cell Biology"),
+    "cell cycle and cell division": ("Biology", "Cell Cycle & Division"),
+    "molecular basis of inheritance": ("Biology", "Molecular Basis of Inheritance"),
+    "principles of inheritance and variation": ("Biology", "Principles of Inheritance"),
+    "human reproduction": ("Biology", "Human Reproduction"),
+    "reproductive health": ("Biology", "Reproductive Health"),
+    "photosynthesis in higher plants": ("Biology", "Photosynthesis"),
+    "respiration in plants": ("Biology", "Respiration in Plants"),
+    "biotechnology principles and processes": ("Biology", "Biotechnology"),
+    "biotechnology and its applications": ("Biology", "Biotechnology"),
+    "ecosystems": ("Biology", "Ecology & Ecosystems"),
+    "biodiversity and conservation": ("Biology", "Biodiversity & Conservation"),
+}
+
+# Canonical chapters + 10–15 signature concepts for BAAI/bge-small-en-v1.5 fallback classification
+CANONICAL_CHAPTER_CONCEPTS: dict[str, dict[str, str]] = {
+    "Physics": {
+        "Electrostatics": "coulomb law electric dipole gauss law electric flux capacitor dielectric parallel plate potential energy point charge field intensity",
+        "Current Electricity": "kirchhoff rule wheatstone bridge meter bridge ohm law drift velocity resistivity potentiometer internal resistance emf resistor network",
+        "Magnetism & Moving Charges": "biot savart law ampere circuital law lorentz force cyclotron solenoid toroid moving coil galvanometer magnetic dipole susceptibility",
+        "EMI & Alternating Current": "faraday law lenz law self inductance mutual inductance motional emf lcr circuit resonance impedance power factor transformer eddy current",
+        "Ray Optics & Optical Instruments": "snell law refraction convex lens concave mirror focal length prism critical angle total internal reflection lens maker microscope telescope",
+        "Wave Optics": "young double slit interference diffraction huygens principle fringe width polarization brewster law coherent sources single slit resolving power",
+        "Modern Physics": "photoelectric effect work function threshold frequency de broglie wavelength bohr model hydrogen spectrum nuclear binding energy radioactivity half life alpha beta",
+        "Semiconductors & Logic Gates": "pn junction diode zener diode rectifier transistor amplifier logic gate nand nor xor boolean band gap intrinsic extrinsic",
+        "Thermodynamics & KTG": "carnot engine adiabatic isothermal isobaric entropy internal energy first law thermodynamics specific heat ideal gas rms speed mean free path",
+        "Laws of Motion": "newton laws friction free body diagram pulley tension banked road centripetal force pseudo force impulse momentum conservation",
+        "Work, Energy & Power": "work energy theorem kinetic energy potential energy conservative force spring constant elastic collision inelastic collision power",
+        "Rotational Motion": "moment of inertia parallel axis theorem torque angular momentum rolling motion radius of gyration center of mass pure rolling",
+        "Gravitation": "kepler law escape velocity orbital velocity gravitational potential satellite acceleration due to gravity binding energy",
+        "Oscillations & Waves": "simple harmonic motion pendulum spring mass system standing wave organ pipe beats doppler effect wave velocity resonance",
+    },
+    "Chemistry": {
+        "Chemical Bonding & Molecular Structure": "hybridization vsepr theory molecular orbital bond order dipole moment hydrogen bonding sigma pi bond resonance lattice energy",
+        "Equilibrium": "le chatelier principle buffer solution henderson equation solubility product ksp kp kc conjugate acid base degree of dissociation ph",
+        "Chemical Thermodynamics": "enthalpy change hess law gibbs free energy entropy spontaneous reaction calorimetry internal energy born haber cycle standard enthalpy",
+        "Electrochemistry": "nernst equation faraday electrolysis molar conductance kohlrausch law standard electrode potential emf galvanic cell salt bridge fuel cell",
+        "Chemical Kinetics": "rate constant order of reaction first order half life arrhenius equation activation energy molecularity zero order rate law",
+        "Solutions": "raoult law ideal solution non ideal azeotrope osmotic pressure vant hoff factor boiling point elevation freezing point depression molarity molality",
+        "Coordination Compounds": "crystal field theory ligand chelate coordination number werner theory isomerism spectrochemical series magnetic moment hybridization",
+        "d- & f-Block Elements": "lanthanoid contraction actinoid oxidation state potassium permanganate dichromate catalytic property colored ion interstitial compound",
+        "p-Block Elements": "halogen interhalogen noble gas xenon fluoride oxyacid phosphorous sulphur nitrogen oxide disproportionation allotrope",
+        "Carbonyl Compounds": "aldol condensation cannizzaro reaction tollens reagent fehling test nucleophilic addition ketone aldehyde carboxylic acid esterification",
+        "Haloalkanes & Haloarenes": "sn1 sn2 mechanism nucleophilic substitution elimination zaitsev markovnikov chiral optical activity grignard reagent aryl halide",
+        "Alcohols, Phenols & Ethers": "reimer tiemann kolbe reaction lucas test dehydration ether williamson synthesis phenol acidity esterification",
+        "Amines": "gabriel phthalimide hoffmann bromamide carbylamine diazonium salt basicity order hinsberg reagent coupling reaction aniline",
+        "Biomolecules": "glucose mutarotation amino acid zwitterion peptide bond protein denaturation enzyme dna rna nucleotide vitamin glycosidic linkage",
+    },
+    "Mathematics": {
+        "Limits, Continuity & Differentiability": "limit l hospital continuity differentiability chain rule mean value theorem rolle theorem derivative implicit function logarithmic differentiation",
+        "Integral Calculus": "indefinite integral definite integral integration by parts partial fraction king property area under curve leibniz rule substitution",
+        "Differential Equations": "ordinary differential equation integrating factor homogeneous equation variable separable order degree linear differential equation",
+        "Matrices & Determinants": "matrix inverse adjoint determinant cramer rule eigenvalue rank singular matrix symmetric skew symmetric system of linear equations",
+        "Vectors & 3D Geometry": "dot product cross product scalar triple product direction cosine skew lines shortest distance plane equation vector projection",
+        "Probability & Statistics": "bayes theorem conditional probability binomial distribution random variable variance standard deviation mean median expectation independent events",
+        "Complex Numbers & Quadratic Equations": "argand plane modulus argument de moivre theorem cube root unity discriminant vieta relation quadratic roots conjugate",
+        "Sequences & Series": "arithmetic progression geometric progression harmonic progression telescoping sum sigma notation am gm inequality nth term",
+        "Permutations & Combinations": "factorial combination permutation circular arrangement derangement multinomial theorem identical objects distribution",
+        "Binomial Theorem": "binomial coefficient general term middle term multinomial expansion remainder divisibility pascal triangle independent term",
+        "Coordinate Geometry": "straight line slope circle tangent chord parabola focus directrix ellipse eccentricity hyperbola asymptote focal chord",
+        "Trigonometry": "trigonometric identity compound angle general solution inverse trigonometric principal value sin cos tan domain range",
+    },
+    "Biology": {
+        "Animal Kingdom": "porifera cnidaria platyhelminthes annelida arthropoda mollusca echinodermata chordata coelom symmetry notochord mammalia aves",
+        "Plant Kingdom": "algae bryophyte pteridophyte gymnosperm angiosperm alternation of generations sporophyte gametophyte chlorophyceae rhodophyceae",
+        "Biological Classification": "monera protista fungi plantae animalia virus viroid prion lichen archaebacteria cyanobacterium mycoplasma basidiomycetes",
+        "Cell Biology": "mitochondria ribosome golgi apparatus endoplasmic reticulum lysosome chloroplast cell wall plasma membrane fluid mosaic nucleolus",
+        "Cell Cycle & Division": "mitosis meiosis prophase metaphase anaphase telophase crossing over synapsis pachytene checkpoint interphase",
+        "Principles of Inheritance": "mendel law dominance segregation independent assortment linkage recombination pedigree haemophilia down syndrome pleiotropy",
+        "Molecular Basis of Inheritance": "dna replication transcription translation genetic code lac operon central dogma histone nucleosome polymerase ribosome",
+        "Human Reproduction": "spermatogenesis oogenesis menstrual cycle ovulation fertilization implantation placenta corpus luteum blastocyst LH FSH",
+        "Reproductive Health": "contraception iud mtp ivf zift gift amniocentesis sexually transmitted infection sterilization vasectomy tubectomy",
+        "Photosynthesis": "calvin cycle rubisco photosystem ii photophosphorylation c3 c4 pathway kranz anatomy photorespiration light reaction",
+        "Respiration in Plants": "glycolysis krebs cycle electron transport chain oxidative phosphorylation respiratory quotient fermentation atp synthase",
+        "Biotechnology": "restriction enzyme plasmid pcr gel electrophoresis recombinant dna bt toxin agrobacterium vector selectable marker insulin",
+        "Ecology & Ecosystems": "trophic level food web ecological pyramid energy flow productivity decomposition nutrient cycle keystone species niche",
+        "Biodiversity & Conservation": "species richness hotspot endemic in situ ex situ biosphere reserve national park extinction red data book",
+    },
+}
+
+_CHAPTER_EMBED_CACHE: dict[str, tuple[list[str], np.ndarray]] = {}
+
 NTA_PORTAL_URL = "https://nta.gov.in/downloads/"
 NTA_REQUEST_TIMEOUT = (8, 15)           # Strict (connect, read) HTTP timeout
 NTA_STREAM_DEADLINE_SEC = 25.0          # Hard wall-clock cap per NTA PDF download
@@ -437,10 +621,113 @@ def normalize_subject(raw: str, exam: str) -> str:
     return s.title() if len(s) <= 40 else ("Science" if exam.startswith("cbse") else "General")
 
 
-def normalize_chapter(raw: str) -> str:
+def _strip_footer_and_garbage(text: str) -> str:
+    """Remove Kruti Dev Hindi gibberish, CBSE page-turn footers (P.T.O., paper codes) & symbol boxes."""
+    if not text:
+        return ""
+    s = str(text).replace("\r\n", "\n").replace("\r", "\n")
+    s = KRUTI_DEV_RE.sub(" ", s)
+    s = FOOTER_JUNK_RE.sub(" ", s)
+    s = re.sub(r"^\s*[1-6]\s*$", "", s, flags=re.M)
+    s = re.sub(r"([A-Za-z])\s*\n\s*→\s*\n?", r"$\vec{\1}$ ", s)
+    s = re.sub(r"[□\ufffd]+(?=\s*\d)", "°", s)
+    s = re.sub(r"[□\ufffd]+(?=\s*[A-Z]{2,3})", "∠", s)
+    s = re.sub(r"√\{([^{}]+)\}", r"$\\sqrt{\1}$", s)
+    s = re.sub(r"([A-Za-z]_\d)(on|at|in|of|is|to|by|for|and)\b", r"\1 \2", s, flags=re.I)
+    # Strip lines dominated by missing-glyph boxes (> 5% or 3+ in a row)
+    clean_lines: list[str] = []
+    for ln in s.split("\n"):
+        if GLYPH_BOX_RUN_RE.search(ln):
+            continue
+        if len(ln) >= 6:
+            bad = sum(1 for ch in ln if ch in "■□\ufffd")
+            if (bad / len(ln)) > 0.05:
+                continue
+        clean_lines.append(ln)
+    s = "\n".join(clean_lines)
+    # Reflow broken PDF mid-sentence line wraps (keep (a), (b), (i), (ii), OR)
+    s = re.sub(r"([^\n.?!:;])\n(?![ \t]*(?:\([a-zivx]+\)|\d+[.)]|OR\b))", r"\1 ", s, flags=re.I)
+    return clean_whitespace(s)
+
+
+def _is_clean_question(rec: QuestionRecord) -> bool:
+    """Hard v2.3.1 quality gate applied to every record before clustering/packaging."""
+    txt = rec.question_text or ""
+    subj = (rec.subject or "").lower()
+    if len(txt.strip()) < 10:
+        return False
+    # 1. Strict English-only (except explicit Hindi subject)
+    if "hindi" not in subj and DEVANAGARI_RE.search(txt):
+        return False
+    # 2. Missing-glyph box purge
+    if GLYPH_BOX_RUN_RE.search(txt):
+        return False
+    bad_cnt = sum(1 for ch in txt if ch in "■□\ufffd")
+    if (bad_cnt / max(len(txt), 1)) > 0.05:
+        return False
+    # 3. Multi-page merged dump purge
+    if len(txt) > MAX_QUESTION_LEN:
+        return False
+    if SECTION_HEADER_RE.search(txt) or "questions number" in txt.lower():
+        return False
+    if len(MULTI_Q_NUM_RE.findall(txt)) >= 4:
+        return False
+    # 4. Dead [IMAGE] placeholder with no bundled image
+    if "[IMAGE]" in txt.upper() and not rec.image_url:
+        return False
+    return True
+
+
+def _is_qr_or_margin_junk(pil_img: Image.Image, img_rect: Any | None, page_h: float) -> bool:
+    """Block QR codes, barcodes, logos, and page-margin header/footer images."""
+    w, h = pil_img.size
+    if w < MIN_IMAGE_DIM or h < MIN_IMAGE_DIM:
+        return True
+    # Margin check: top 10% or bottom 12% of page
+    if img_rect is not None and page_h > 0:
+        if img_rect.y0 < page_h * 0.10 or img_rect.y1 > page_h * 0.88:
+            return True
+    # Square QR code detector (OpenCV if present, else high-frequency B&W pixel density heuristic)
+    ratio = w / float(max(h, 1))
+    if 0.85 <= ratio <= 1.15:
+        try:
+            gray = pil_img.convert("L")
+            if max(gray.size) > 512:
+                gray = gray.copy()
+                gray.thumbnail((512, 512))
+            arr = np.asarray(gray)
+            try:
+                import cv2  # type: ignore
+                found, _ = cv2.QRCodeDetector().detect(arr)
+                if found:
+                    return True
+            except Exception:
+                pass
+            bw_frac = float(np.mean((arr < 55) | (arr > 205)))
+            if bw_frac > 0.82:
+                binary = (arr < 128).astype(np.int8)
+                row_trans = float(np.mean(np.abs(np.diff(binary, axis=1))))
+                col_trans = float(np.mean(np.abs(np.diff(binary, axis=0))))
+                if row_trans > 0.10 and col_trans > 0.10:
+                    return True
+        except Exception:
+            pass
+    return False
+
+
+def normalize_chapter(raw: str, subject: str = "") -> str:
+    """Strip 'Chapter X:' prefixes and map known aliases strictly to canonical NCERT/NTA chapters."""
     s = clean_whitespace(raw)
-    if not s or s.lower() in {"none", "null", "unknown", "n/a", "misc"}:
+    s = CHAPTER_PREFIX_RE.sub("", s).strip()
+    if not s or GENERIC_CHAPTER_RE.match(s):
         return "General"
+    low = re.sub(r"[^a-z0-9, ]+", " ", s.lower()).strip()
+    low = re.sub(r"\s+", " ", low)
+    if low in CANONICAL_CHAPTER_ALIASES:
+        canon_subj, canon_ch = CANONICAL_CHAPTER_ALIASES[low]
+        # Respect strict subject locking when caller specified subject
+        if not subject or subject == canon_subj or subject == "General":
+            return canon_ch
     return s[:120]
 
 
@@ -1891,43 +2178,73 @@ def load_hf_nalanda_bench(target_exam: str | None = None) -> list[QuestionRecord
 
 
 def _infer_chapter_from_text(text: str, subject: str, fallback: str) -> str:
-    """Lightweight keyword-based chapter classifier when an OCR-recovered question lacks metadata."""
+    """High-precision multi-word phrase fallback classifier locked strictly to the question's subject."""
     low = text.lower()
-    chapter_keywords: dict[str, list[tuple[str, tuple[str, ...]]]] = {
+    phrase_map: dict[str, list[tuple[str, tuple[str, ...]]]] = {
         "Physics": [
-            ("Electrostatics", ("coulomb", "gauss", "electric dipole", "electric field", "capacit", "potential energy of charge")),
-            ("Current Electricity", ("kirchhoff", "wheatstone", "meter bridge", "ohm's law", "drift velocity", "resistivity", "potentiometer", "resistor")),
-            ("Magnetism & EMI", ("lorentz", "biot-savart", "ampere", "magnetic field", "faraday", "lenz", "inductance", "solenoid", "galvanometer")),
-            ("Optics", ("snell", "refraction", "diffraction", "interference", "young's double", "convex lens", "concave mirror", "focal length", "prism")),
-            ("Modern Physics", ("photoelectric", "de broglie", "bohr", "half-life", "radioactive", "binding energy", "nuclear", "diode", "transistor", "logic gate")),
-            ("Thermodynamics", ("carnot", "adiabatic", "isothermal", "entropy", "internal energy", "specific heat", "ideal gas")),
-            ("Mechanics", ("projectile", "friction", "newton", "torque", "moment of inertia", "angular momentum", "kepler", "gravitation", "pendulum", "bernoulli")),
-            ("Waves & SHM", ("harmonic motion", "standing wave", "doppler", "beat frequency", "amplitude", "frequency", "wavelength")),
+            ("Electrostatics", ("coulomb's law", "electric dipole", "gauss's law", "electric flux", "parallel plate capacitor", "dielectric constant")),
+            ("Current Electricity", ("kirchhoff", "wheatstone bridge", "meter bridge", "ohm's law", "drift velocity", "potentiometer", "resistor")),
+            ("Magnetism & Moving Charges", ("biot-savart", "ampere's law", "lorentz force", "cyclotron", "solenoid", "moving coil galvanometer")),
+            ("EMI & Alternating Current", ("faraday's law", "lenz's law", "self inductance", "mutual inductance", "lcr circuit", "power factor", "transformer")),
+            ("Ray Optics & Optical Instruments", ("snell's law", "total internal reflection", "convex lens", "concave mirror", "focal length", "prism", "refraction")),
+            ("Wave Optics", ("young's double slit", "huygens", "fringe width", "single slit diffraction", "brewster", "polarization")),
+            ("Modern Physics", ("photoelectric effect", "work function", "de broglie", "bohr model", "binding energy", "half-life", "radioactive decay")),
+            ("Semiconductors & Logic Gates", ("zener diode", "p-n junction", "logic gate", "nand gate", "nor gate", "full wave rectifier", "transistor")),
+            ("Thermodynamics & KTG", ("carnot engine", "adiabatic process", "isothermal process", "ideal gas", "rms speed", "first law of thermodynamics")),
+            ("Laws of Motion", ("free body diagram", "coefficient of friction", "banked road", "newton's second law", "centripetal force")),
+            ("Rotational Motion", ("moment of inertia", "parallel axis theorem", "angular momentum", "pure rolling", "radius of gyration")),
+            ("Gravitation", ("kepler's law", "escape velocity", "orbital velocity", "gravitational potential", "geostationary satellite")),
+            ("Oscillations & Waves", ("simple harmonic motion", "simple pendulum", "standing wave", "organ pipe", "doppler effect", "beat frequency")),
         ],
         "Chemistry": [
-            ("Chemical Bonding", ("hybridization", "vsepr", "molecular orbital", "dipole moment", "bond order", "hydrogen bond")),
-            ("Equilibrium", ("le chatelier", "buffer", "ph ", "solubility product", "ksp", "equilibrium constant")),
-            ("Thermodynamics", ("enthalpy", "gibbs", "hess's law", "entropy", "spontaneous", "calorimetr")),
-            ("Electrochemistry", ("nernst", "faraday", "conductance", "emf", "galvanic", "electrolysis", "kohlrausch")),
-            ("Chemical Kinetics", ("rate constant", "first order", "activation energy", "arrhenius", "half-life", "molecularity")),
-            ("Organic Chemistry", ("sn1", "sn2", "markovnikov", "aldol", "cannizzaro", "grignard", "benzene", "isomer", "iupac", "electrophilic", "nucleophilic")),
-            ("Coordination Compounds", ("ligand", "cft", "crystal field", "chelate", "coordination number", "werner", "isomerism")),
-            ("Periodic & p/d-Block", ("electronegativity", "ionization enthalpy", "lanthanoid", "oxidation state", "actinoid", "halogens")),
-            ("Solutions", ("raoult", "molarity", "molality", "osmotic pressure", "colligative", "van't hoff", "boiling point elevation")),
+            ("Chemical Bonding & Molecular Structure", ("hybridization", "vsepr", "molecular orbital", "bond order", "hydrogen bonding", "dipole moment")),
+            ("Equilibrium", ("le chatelier", "buffer solution", "solubility product", "ksp", "henderson", "equilibrium constant")),
+            ("Chemical Thermodynamics", ("hess's law", "gibbs free energy", "standard enthalpy", "born-haber", "spontaneous reaction")),
+            ("Electrochemistry", ("nernst equation", "kohlrausch", "molar conductance", "galvanic cell", "salt bridge", "electrode potential")),
+            ("Chemical Kinetics", ("first order reaction", "rate constant", "activation energy", "arrhenius equation", "zero order reaction")),
+            ("Solutions", ("raoult's law", "osmotic pressure", "van't hoff", "boiling point elevation", "freezing point depression", "azeotrope")),
+            ("Coordination Compounds", ("crystal field", "coordination number", "werner's theory", "spectrochemical series", "chelate")),
+            ("d- & f-Block Elements", ("lanthanoid contraction", "potassium permanganate", "potassium dichromate", "actinoid")),
+            ("p-Block Elements", ("interhalogen", "noble gas", "xenon fluoride", "disproportionation")),
+            ("Carbonyl Compounds", ("aldol condensation", "cannizzaro", "tollens reagent", "fehling's solution", "nucleophilic addition")),
+            ("Haloalkanes & Haloarenes", ("sn1", "sn2", "markovnikov", "grignard reagent", "zaitsev", "wurtz reaction")),
+            ("Alcohols, Phenols & Ethers", ("reimer-tiemann", "kolbe's reaction", "lucas test", "williamson synthesis")),
+            ("Amines", ("gabriel phthalimide", "hoffmann bromamide", "carbylamine", "diazonium salt", "hinsberg")),
+            ("Biomolecules", ("mutarotation", "zwitterion", "peptide bond", "glycosidic linkage", "denaturation of protein")),
+        ],
+        "Mathematics": [
+            ("Limits, Continuity & Differentiability", ("l'hospital", "mean value theorem", "rolle's theorem", "differentiability", "implicit function")),
+            ("Integral Calculus", ("definite integral", "indefinite integral", "integration by parts", "partial fraction", "area under the curve")),
+            ("Differential Equations", ("integrating factor", "differential equation", "variable separable", "homogeneous differential")),
+            ("Matrices & Determinants", ("adjoint of a matrix", "inverse matrix", "cramer's rule", "skew-symmetric", "determinant")),
+            ("Vectors & 3D Geometry", ("scalar triple product", "direction cosine", "skew lines", "shortest distance", "cross product")),
+            ("Probability & Statistics", ("bayes' theorem", "conditional probability", "binomial distribution", "standard deviation", "random variable")),
+            ("Complex Numbers & Quadratic Equations", ("de moivre", "argand plane", "cube roots of unity", "discriminant")),
+            ("Sequences & Series", ("arithmetic progression", "geometric progression", "harmonic progression", "am-gm inequality")),
+            ("Permutations & Combinations", ("circular permutation", "derangement", "number of ways")),
+            ("Binomial Theorem", ("binomial coefficient", "independent term", "binomial expansion")),
+            ("Coordinate Geometry", ("focal chord", "directrix", "eccentricity", "tangent to the circle", "conic section")),
+            ("Trigonometry", ("inverse trigonometric", "general solution", "trigonometric identity")),
         ],
         "Biology": [
-            ("Cell Biology", ("mitochondria", "ribosome", "golgi", "endoplasmic", "mitosis", "meiosis", "chromosome", "prokaryot", "eukaryot")),
-            ("Genetics & Molecular Basis", ("mendel", "allele", "transcription", "translation", "replication", "codon", "dna", "rna", "operon", "pcr")),
-            ("Human Physiology", ("nephron", "cardiac", "alveoli", "hormone", "insulin", "synapse", "sarcomere", "hemoglobin", "digestion", "endocrine")),
-            ("Plant Physiology", ("photosynthesis", "calvin cycle", "krebs", "glycolysis", "xylem", "phloem", "auxin", "gibberellin", "transpiration", "stomat")),
-            ("Ecology & Environment", ("ecosystem", "trophic", "biodiversity", "biomass", "ecological succession", "pollination", "mutualism", "commensalism")),
-            ("Reproduction", ("gametogen", "placenta", "embryo", "pollination", "endosperm", "menstrual", "ovulation", "spermatogen")),
-            ("Biotechnology", ("plasmid", "restriction enzyme", "pcr", "gel electrophoresis", "bt toxin", "recombinant", "agrobacterium", "vector")),
-            ("Biological Classification & Diversity", ("bryophyte", "pteridophyte", "angiosperm", "gymnosperm", "arthropod", "mollusc", "chordat", "fungus", "protista")),
+            ("Animal Kingdom", ("porifera", "cnidaria", "platyhelminthes", "arthropoda", "mollusca", "echinodermata", "notochord")),
+            ("Plant Kingdom", ("bryophyte", "pteridophyte", "gymnosperm", "angiosperm", "alternation of generations")),
+            ("Biological Classification", ("archaebacteria", "cyanobacteria", "mycoplasma", "basidiomycetes", "viroid", "prion")),
+            ("Cell Biology", ("mitochondria", "golgi apparatus", "endoplasmic reticulum", "lysosome", "fluid mosaic")),
+            ("Cell Cycle & Division", ("crossing over", "synapsis", "pachytene", "metaphase plate", "meiosis", "mitosis")),
+            ("Principles of Inheritance", ("independent assortment", "pedigree analysis", "haemophilia", "down syndrome", "pleiotropy")),
+            ("Molecular Basis of Inheritance", ("dna replication", "lac operon", "transcription", "translation", "genetic code")),
+            ("Human Reproduction", ("spermatogenesis", "oogenesis", "menstrual cycle", "corpus luteum", "blastocyst")),
+            ("Reproductive Health", ("amniocentesis", "vasectomy", "tubectomy", "intra uterine device", "ivf")),
+            ("Photosynthesis", ("calvin cycle", "rubisco", "photosystem ii", "kranz anatomy", "photorespiration")),
+            ("Respiration in Plants", ("glycolysis", "krebs cycle", "oxidative phosphorylation", "respiratory quotient")),
+            ("Biotechnology", ("restriction enzyme", "gel electrophoresis", "recombinant dna", "bt toxin", "agrobacterium")),
+            ("Ecology & Ecosystems", ("trophic level", "ecological pyramid", "food web", "keystone species")),
+            ("Biodiversity & Conservation", ("biodiversity hotspot", "ex situ conservation", "in situ conservation", "red data book")),
         ],
     }
-    for chapter_name, keywords in chapter_keywords.get(subject, []):
-        if any(kw in low for kw in keywords):
+    for chapter_name, phrases in phrase_map.get(subject, []):
+        if any(p in low for p in phrases):
             return chapter_name
     return fallback
 
@@ -2093,14 +2410,22 @@ def extract_pdf_questions_and_media(
     paper_kind: str = "SQP",
 ) -> tuple[list[QuestionRecord], dict[int, list[MarkingStep]]]:
     """
-    Extract text (with inline LaTeX normalization + RapidOCR fallback for scanned
-    image-only pages) and compressed WebP diagrams from an official PDF using PyMuPDF.
-    Skips PDFs > 15 MB, enforces a per-PDF time guard, and catches all MuPDF/zlib errors.
+    v2.3.1 strict PDF extractor:
+    - Drops Devanagari/Hindi pages (unless subject == 'Hindi').
+    - Rejects QR codes, top-10%/bottom-12% margin logos, and repeated image hashes across pages.
+    - Attaches an image ONLY when question text matches FIGURE_REF_RE AND the image's
+      vertical center lies strictly inside that question's [y0, y1] bounding box on the same page
+      with 1-to-1 exclusive ownership (ambiguous images are dropped!).
+    - Truncates option parsing strictly before the next question marker / P.T.O. / SECTION header.
     """
     questions: list[QuestionRecord] = []
     ms_by_qnum: dict[int, list[MarkingStep]] = {}
-    full_pages: list[tuple[int, str]] = []
-    page_images: dict[int, list[str]] = defaultdict(list)
+    q_split_re = re.compile(r"(?m)^(?:Q\.?\s*(\d{1,3})\s*[.):\-]|(\d{1,3})\s*[.)]\s+(?=[A-Z($]))")
+    opt_re = re.compile(
+        r"(?:^|\n|\s)\(?\s*([A-Da-d])\s*[\).]\s+(.*?)(?=(?:\s+\(?\s*[A-Da-d]\s*[\).]\s+)|$)",
+        flags=re.S,
+    )
+    marks_re = re.compile(r"[\[(]\s*(\d+)\s*(?:marks?|m)?\s*[\])]\s*$", flags=re.I)
 
     try:
         if not pdf_path.exists() or pdf_path.stat().st_size > CBSE_PDF_MAX_BYTES:
@@ -2111,50 +2436,64 @@ def extract_pdf_questions_and_media(
         log.warning("PyMuPDF failed opening %s: %s", pdf_path.name, exc)
         return questions, ms_by_qnum
 
+    # Pass 1: count image SHA-256 occurrences across pages so repeated headers/QR/logos get purged
+    hash_page_counts: Counter[str] = Counter()
+    raw_page_imgs: dict[int, list[tuple[str, bytes, Any]]] = defaultdict(list)
+    page_texts: list[tuple[int, str, float, list[tuple[float, str]]]] = []
     parse_deadline = time.monotonic() + CBSE_PDF_PARSE_TIMEOUT_SEC
     try:
         for page_idx, page in enumerate(doc):
             if time.monotonic() > parse_deadline:
-                log.info("Per-PDF parse timeout reached (%ss) on %s — keeping %d pages parsed", CBSE_PDF_PARSE_TIMEOUT_SEC, pdf_path.name, len(full_pages))
                 break
             try:
+                page_h = float(page.rect.height or 842.0)
                 page_text = (page.get_text("text") or "").strip()
-
+                # Strict English-only page drop (unless subject is Hindi)
+                if "hindi" not in subject.lower() and DEVANAGARI_RE.search(page_text):
+                    continue
                 if len(page_text) < 40 and page.get_images(full=False) and time.monotonic() < parse_deadline:
                     try:
                         pix = page.get_pixmap(dpi=150, colorspace=fitz.csRGB)
                         with Image.open(io.BytesIO(pix.tobytes("png"))) as scan_img:
                             ocr_txt = run_ocr_on_image(scan_img)
-                            if len(ocr_txt) > len(page_text):
+                            if ocr_txt and ("hindi" in subject.lower() or not DEVANAGARI_RE.search(ocr_txt)):
                                 page_text = ocr_txt
                     except Exception:
                         pass
 
-                full_pages.append((page_idx, page_text))
+                # Collect (y0, block_text) for exact vertical bounding-box ownership
+                y_blocks: list[tuple[float, str]] = []
+                for b in page.get_text("blocks"):
+                    if len(b) >= 5 and isinstance(b[4], str) and b[4].strip():
+                        y_blocks.append((float(b[1]), b[4].strip()))
+                page_texts.append((page_idx, page_text, page_h, y_blocks))
 
                 if is_marking_scheme:
                     continue
 
-                # Extract embedded diagrams/images on the page and compress to WebP
-                for img_idx, img_info in enumerate(page.get_images(full=True)):
+                seen_on_page: set[str] = set()
+                for img_info in page.get_images(full=True):
                     if time.monotonic() > parse_deadline:
                         break
                     xref = img_info[0]
+                    rects = page.get_image_rects(xref)
+                    if not rects:
+                        continue
+                    rect = rects[0]
                     try:
                         extracted = doc.extract_image(xref)
                         raw_bytes = extracted.get("image")
                         if not raw_bytes:
                             continue
-                        with Image.open(io.BytesIO(raw_bytes)) as pil_img:
-                            img_id = stable_id(f"{exam}_img", pdf_path.stem, page_idx, img_idx, xref)
-                            out_path = MEDIA_DIR / exam / f"{img_id}.webp"
-                            if save_image_as_webp(pil_img, out_path):
-                                page_images[page_idx].append(f"images/{img_id}.webp")
+                        ih = hashlib.sha256(raw_bytes).hexdigest()
+                        if ih not in seen_on_page:
+                            hash_page_counts[ih] += 1
+                            seen_on_page.add(ih)
+                        raw_page_imgs[page_idx].append((ih, raw_bytes, rect))
                     except Exception:
                         continue
             except Exception as exc:
                 log.debug("Skipping corrupted page %d in %s: %s", page_idx, pdf_path.name, exc)
-                continue
     except Exception as exc:
         log.warning("Corrupted/zlib error while reading %s: %s", pdf_path.name, exc)
     finally:
@@ -2163,92 +2502,127 @@ def extract_pdf_questions_and_media(
         except Exception:
             pass
 
-    # Build combined text with page markers so diagrams map to their question's page
-    q_split_re = re.compile(
-        r"(?m)^(?:Q\.?\s*(\d{1,3})\s*[.):\-]|(\d{1,3})\s*[.)]\s+(?=[A-Z($]))"
-    )
-    opt_re = re.compile(
-        r"(?:^|\n|\s)\(?\s*([A-Da-d])\s*[\).]\s+(.*?)(?=(?:\s+\(?\s*[A-Da-d]\s*[\).]\s+)|$)",
-        flags=re.S,
-    )
-    marks_re = re.compile(r"[\[(]\s*(\d+)\s*(?:marks?|m)?\s*[\])]\s*$", flags=re.I)
-
-    combined_lines: list[tuple[int, str]] = []
-    for p_idx, p_txt in full_pages:
-        combined_lines.append((p_idx, f"\n[[PAGE:{p_idx}]]\n{p_txt}"))
-    full_text = "\n".join(chunk for _, chunk in combined_lines)
-
-    matches = list(q_split_re.finditer(full_text))
-    if not matches:
-        return questions, ms_by_qnum
-
-    for i, match in enumerate(matches):
-        qnum_str = match.group(1) or match.group(2)
-        if not qnum_str:
-            continue
-        qnum = int(qnum_str)
-        if qnum < 1 or qnum > 250:
-            continue
-
-        start = match.end()
-        end = matches[i + 1].start() if i + 1 < len(matches) else len(full_text)
-        block = full_text[start:end]
-
-        page_tags = [int(p) for p in re.findall(r"\[\[PAGE:(\d+)\]\]", block)]
-        if not page_tags:
-            prev_pages = re.findall(r"\[\[PAGE:(\d+)\]\]", full_text[:match.start()])
-            page_tags = [int(prev_pages[-1])] if prev_pages else [0]
-        block = re.sub(r"\[\[PAGE:\d+\]\]", " ", block)
-        block = normalize_latex(block)
-        if len(block) < 18:
-            continue
-
-        # Parse trailing marks indicator (e.g., [3], (2 marks))
-        marks = 1
-        m_marks = marks_re.search(block)
-        if m_marks:
+    # Materialize ONLY unique, non-margin, non-QR images with vertical center y-coords
+    page_valid_imgs: dict[int, list[tuple[float, str, str]]] = defaultdict(list)  # (cy, img_hash, rel_path)
+    for page_idx, _, page_h, _ in page_texts:
+        for img_idx, (ih, raw_bytes, rect) in enumerate(raw_page_imgs.get(page_idx, [])):
+            # Drop any image whose hash appeared on > 1 page (watermarks/logos/QR)
+            if hash_page_counts[ih] > 1:
+                continue
             try:
-                val = int(m_marks.group(1))
-                if 1 <= val <= 10:
-                    marks = val
-            except ValueError:
-                pass
-            block = block[:m_marks.start()].strip()
+                with Image.open(io.BytesIO(raw_bytes)) as pil_img:
+                    if _is_qr_or_margin_junk(pil_img, rect, page_h):
+                        continue
+                    img_id = stable_id(f"{exam}_img", pdf_path.stem, page_idx, img_idx, ih[:10])
+                    out_path = MEDIA_DIR / exam / f"{img_id}.webp"
+                    if save_image_as_webp(pil_img, out_path):
+                        cy = float(rect.y0 + rect.y1) * 0.5
+                        page_valid_imgs[page_idx].append((cy, ih, f"images/{img_id}.webp"))
+            except Exception:
+                continue
 
-        if is_marking_scheme:
-            steps = parse_solution_steps(f"qnum_{qnum}", block, marks)
-            if steps:
-                ms_by_qnum[qnum] = steps
+    # Pass 2: Parse single questions per page strictly within [q_y0, q_y1] vertical bands
+    claimed_hashes: set[str] = set()
+    for page_idx, page_text, page_h, y_blocks in page_texts:
+        matches = list(q_split_re.finditer(page_text))
+        if not matches:
             continue
 
-        # Separate MCQ options if (A)/(B)/(C)/(D) pattern is cleanly present
-        opts: dict[str, str] = {}
-        opt_matches = list(opt_re.finditer(block))
-        if len(opt_matches) >= 3:
-            labels_found = {m.group(1).upper() for m in opt_matches}
-            if {"A", "B", "C"}.issubset(labels_found):
-                first_opt_pos = opt_matches[0].start()
-                stem = block[:first_opt_pos].strip()
-                if len(stem) >= 12:
-                    for om in opt_matches:
-                        opts[om.group(1).upper()] = clean_whitespace(om.group(2))
-                    block = stem
+        # Precompute y0 for each question match using block positions
+        q_y0s: list[float] = []
+        for match in matches:
+            snippet = match.group(0).strip()[:18]
+            found_y = -1.0
+            for by0, btxt in y_blocks:
+                if snippet in btxt:
+                    found_y = by0
+                    break
+            q_y0s.append(found_y)
 
-        img_rel = ""
-        for p_idx in page_tags:
-            if page_images.get(p_idx):
-                img_rel = page_images[p_idx].pop(0)
-                break
+        for i, match in enumerate(matches):
+            qnum_str = match.group(1) or match.group(2)
+            if not qnum_str:
+                continue
+            qnum = int(qnum_str)
+            if qnum < 1 or qnum > 250:
+                continue
 
-        qid = stable_id(f"{exam}_pdf", pdf_path.stem, year, qnum, block)
-        qtype = "MCQ" if opts else ("SA" if marks <= 3 else "LA")
-        if paper_kind and paper_kind != "SQP":
-            qtype = f"{paper_kind}_{qtype}"
+            start = match.end()
+            end = matches[i + 1].start() if i + 1 < len(matches) else len(page_text)
+            block = page_text[start:end]
 
-        chapter = _infer_chapter_from_text(block, subject, subject)
+            # Cut strictly at any SECTION header or P.T.O. footer to avoid merged dumps / stolen options
+            sec_hit = SECTION_HEADER_RE.search(block)
+            if sec_hit:
+                block = block[:sec_hit.start()]
+            pto_hit = re.search(r"\bP\.?\s*T\.?\s*O\.?\b", block, flags=re.I)
+            if pto_hit:
+                block = block[:pto_hit.start()]
 
-        questions.append(
-            QuestionRecord(
+            block = _strip_footer_and_garbage(normalize_latex(block))
+            if len(block) < 18 or len(block) > MAX_QUESTION_LEN:
+                continue
+            if "hindi" not in subject.lower() and DEVANAGARI_RE.search(block):
+                continue
+
+            marks = 1
+            m_marks = marks_re.search(block)
+            if m_marks:
+                try:
+                    val = int(m_marks.group(1))
+                    if 1 <= val <= 10:
+                        marks = val
+                except ValueError:
+                    pass
+                block = block[:m_marks.start()].strip()
+
+            if is_marking_scheme:
+                steps = parse_solution_steps(f"qnum_{qnum}", block, marks)
+                if steps:
+                    ms_by_qnum[qnum] = steps
+                continue
+
+            # Parse MCQ options strictly inside this single truncated question block
+            opts: dict[str, str] = {}
+            opt_matches = list(opt_re.finditer(block))
+            if len(opt_matches) >= 3:
+                labels_found = {m.group(1).upper() for m in opt_matches}
+                if {"A", "B", "C"}.issubset(labels_found):
+                    first_opt_pos = opt_matches[0].start()
+                    stem = block[:first_opt_pos].strip()
+                    if len(stem) >= 12:
+                        for om in opt_matches:
+                            ov = _strip_footer_and_garbage(om.group(2))
+                            if ov:
+                                opts[om.group(1).upper()] = ov
+                        block = stem
+
+            # Strict diagram ownership: ONLY attach if text references figure/diagram AND vertical center lies in [y0, y1]
+            img_rel = ""
+            if FIGURE_REF_RE.search(block):
+                y0 = q_y0s[i]
+                y1 = q_y0s[i + 1] if (i + 1 < len(q_y0s) and q_y0s[i + 1] > y0) else (page_h * 0.88)
+                if y0 >= 0:
+                    candidates = [
+                        (cy, ih, rel)
+                        for cy, ih, rel in page_valid_imgs.get(page_idx, [])
+                        if ih not in claimed_hashes and y0 <= cy <= y1
+                    ]
+                    if len(candidates) == 1:
+                        _, chosen_h, chosen_rel = candidates[0]
+                        claimed_hashes.add(chosen_h)
+                        img_rel = chosen_rel
+
+            if "[IMAGE]" in block.upper() and not img_rel:
+                continue
+
+            qid = stable_id(f"{exam}_pdf", pdf_path.stem, year, qnum, block)
+            qtype = "MCQ" if opts else ("SA" if marks <= 3 else "LA")
+            if paper_kind and paper_kind != "SQP":
+                qtype = f"{paper_kind}_{qtype}"
+
+            chapter = _infer_chapter_from_text(block, subject, "General")
+            rec = QuestionRecord(
                 id=qid,
                 exam=exam,
                 subject=subject,
@@ -2261,7 +2635,8 @@ def extract_pdf_questions_and_media(
                 marks=marks,
                 qtype=qtype,
             )
-        )
+            if _is_clean_question(rec):
+                questions.append(rec)
 
     return questions, ms_by_qnum
 
@@ -3050,6 +3425,120 @@ def derive_concept_name(texts: list[str], fallback_chapter: str) -> str:
     return " · ".join(top) if top else fallback_chapter
 
 
+def load_hf_jeebench() -> list[QuestionRecord]:
+    """[HF-JEE] Ingest open non-gated daman1209arora/jeebench Physics/Math/Chemistry problems."""
+    repo_id = "daman1209arora/jeebench"
+    try:
+        from datasets import load_dataset
+    except Exception:
+        return []
+    records: list[QuestionRecord] = []
+    try:
+        log.info("[HF-JEE] Loading %s ...", repo_id)
+        ds_dict = load_dataset(repo_id)
+        for split_name, ds in ds_dict.items():
+            for idx, row in enumerate(ds):
+                if not isinstance(row, dict):
+                    continue
+                lm = {str(k).lower(): v for k, v in row.items()}
+                qtext = _strip_footer_and_garbage(normalize_latex(_safe_str(lm.get("question") or lm.get("problem"))))
+                if len(qtext) < 12:
+                    continue
+                subj_raw = _safe_str(lm.get("subject"))
+                subject = normalize_subject(subj_raw, "jee_main")
+                if subject not in {"Physics", "Chemistry", "Mathematics"}:
+                    continue
+                opts = _extract_flat_options(lm)
+                if not opts:
+                    stem, parsed_o = _parse_mcq_from_prompt(qtext)
+                    if parsed_o:
+                        qtext = stem
+                        opts = parsed_o
+                ans = _safe_str(lm.get("gold") or lm.get("answer") or lm.get("correct_answer")).strip()
+                correct_opt = _normalize_option_letter(ans) if opts else ""
+                year = extract_year(_safe_str(lm.get("year") or lm.get("source")), fallback=0)
+                chapter = normalize_chapter(_infer_chapter_from_text(qtext, subject, "General"), subject)
+                qid = stable_id("hf_jeebench", split_name, idx, qtext[:100])
+                rec = QuestionRecord(
+                    id=qid,
+                    exam="jee_main",
+                    subject=subject,
+                    chapter=chapter,
+                    question_text=qtext,
+                    options_json=json.dumps(opts, ensure_ascii=False) if opts else "",
+                    correct_answer=correct_opt or ans,
+                    correct_option=correct_opt,
+                    answer_key=ans or correct_opt,
+                    year=year,
+                    marks=4,
+                    qtype="PRACTICE_MCQ" if opts else "PRACTICE_INTEGER",
+                )
+                if _is_clean_question(rec):
+                    records.append(rec)
+    except Exception as exc:
+        log.warning("[HF-JEE] Failed loading %s: %s", repo_id, exc)
+    log.info("[HF-JEE] Source [%s] -> %d practice/benchmark questions", repo_id, len(records))
+    return records
+
+
+def _classify_generic_chapters_with_embeddings(
+    model: Any,
+    records: list[QuestionRecord],
+) -> int:
+    """
+    Use BAAI/bge-small-en-v1.5 cosine similarity ONLY on records whose chapter is
+    still missing/generic ('General', 'Biology (test)', 'Mathematics (2)', etc.).
+    Strictly subject-locked, requires top_score >= 0.48 and margin >= 0.04,
+    otherwise places in 'Miscellaneous (<Subject>)'.
+    """
+    fixed = 0
+    by_subj: dict[str, list[QuestionRecord]] = defaultdict(list)
+    for r in records:
+        if not r.chapter or GENERIC_CHAPTER_RE.match(r.chapter.strip()):
+            by_subj[r.subject].append(r)
+
+    for subject, items in by_subj.items():
+        canon_map = CANONICAL_CHAPTER_CONCEPTS.get(subject)
+        if not canon_map:
+            for r in items:
+                r.chapter = f"Miscellaneous ({subject})"
+                fixed += 1
+            continue
+        if subject not in _CHAPTER_EMBED_CACHE:
+            names = list(canon_map.keys())
+            descs = [f"{name}: {canon_map[name]}" for name in names]
+            embs = model.encode(
+                descs,
+                batch_size=32,
+                normalize_embeddings=True,
+                show_progress_bar=False,
+                convert_to_numpy=True,
+            ).astype(np.float32, copy=False)
+            _CHAPTER_EMBED_CACHE[subject] = (names, embs)
+        names, ref_embs = _CHAPTER_EMBED_CACHE[subject]
+
+        q_texts = [r.question_text[:512] for r in items]
+        q_embs = model.encode(
+            q_texts,
+            batch_size=EMBED_BATCH_SIZE,
+            normalize_embeddings=True,
+            show_progress_bar=False,
+            convert_to_numpy=True,
+        ).astype(np.float32, copy=False)
+        sims = q_embs @ ref_embs.T
+        for row_idx, r in enumerate(items):
+            scores = sims[row_idx]
+            order = np.argsort(scores)[::-1]
+            top_score = float(scores[order[0]])
+            second_score = float(scores[order[1]]) if len(order) > 1 else 0.0
+            if top_score >= 0.48 and (top_score - second_score) >= 0.04:
+                r.chapter = names[int(order[0])]
+            else:
+                r.chapter = f"Miscellaneous ({subject})"
+            fixed += 1
+    return fixed
+
+
 def cluster_and_analyze(records_by_exam: dict[str, list[QuestionRecord]]) -> dict[str, list[ConceptAnalytics]]:
     """
     Embed questions per (exam, subject, chapter) using BAAI/bge-small-en-v1.5
@@ -3070,6 +3559,11 @@ def cluster_and_analyze(records_by_exam: dict[str, list[QuestionRecord]]) -> dic
         if not records:
             analytics_by_exam[exam] = []
             continue
+
+        # Run strict subject-locked embedding classification on generic/dump chapters BEFORE clustering!
+        reclassified = _classify_generic_chapters_with_embeddings(model, records)
+        if reclassified:
+            log.info("  -> %s: classified %d generic-chapter records (confidence margin >= 0.04)", exam, reclassified)
 
         all_exam_years = sorted({r.year for r in records if r.year > 0})
         year_span = max(len(all_exam_years), 1)
@@ -3218,8 +3712,8 @@ def build_pack_zip(
                     r.answer_key or r.correct_answer,
                     r.year,
                     r.marks,
-                    "MCQ" if (r.exam in {"jee_main", "neet_ug"} or bool(r.options_json)) else r.qtype,
-                    "MCQ" if (r.exam in {"jee_main", "neet_ug"} or bool(r.options_json)) else r.qtype,
+                    r.qtype if r.qtype.upper().startswith("PRACTICE") else ("MCQ" if (r.exam in {"jee_main", "neet_ug"} or bool(r.options_json)) else r.qtype),
+                    "MCQ" if bool(r.options_json) else r.qtype,
                     r.concept_name,
                     r.concept_cluster_id,
                     r.repeat_count,
@@ -3361,12 +3855,13 @@ def main() -> int:
     session = make_http_session()
     collected: list[QuestionRecord] = []
 
-    # --- JEE Main pipeline (target: 10,000+ PYQs) ---
+    # --- JEE Main pipeline (target: 10,000+ PYQs + tagged Practice boost) ---
     if "jee_main" in selected_set:
         collected.extend(load_hf_eqourse_jee_main())
         collected.extend(load_hf_abc8264_jee_chem())
         collected.extend(load_hf_pw_jee_2025_math())
         collected.extend(load_hf_ck0607_jee_2025())
+        collected.extend(load_hf_jeebench())
         collected.extend(load_hostserver_jee_main())
         collected.extend(load_hf_nalanda_bench(target_exam="jee_main"))
         collected.extend(load_hf_jee_neet_benchmark(target_exam="jee_main"))
@@ -3393,9 +3888,31 @@ def main() -> int:
     if nta_targets:
         collected.extend(scrape_nta_downloads_portal(nta_targets))
 
+    # Final v2.3.1 text sanitize + strict quality purge before deduplication & clustering
+    cleaned_collected: list[QuestionRecord] = []
+    purged_cnt = 0
+    for rec in collected:
+        if rec.exam not in selected_set:
+            continue
+        rec.question_text = _strip_footer_and_garbage(rec.question_text)
+        if rec.options_json:
+            try:
+                om = json.loads(rec.options_json)
+                if isinstance(om, dict):
+                    om = {k: _strip_footer_and_garbage(str(v)) for k, v in om.items() if _strip_footer_and_garbage(str(v))}
+                    rec.options_json = json.dumps(om, ensure_ascii=False) if om else ""
+            except Exception:
+                pass
+        rec.chapter = normalize_chapter(rec.chapter, rec.subject)
+        if _is_clean_question(rec):
+            cleaned_collected.append(rec)
+        else:
+            purged_cnt += 1
+    log.info("v2.3.1 purge removed %d corrupted/Hindi/glyph/dump records (%d clean kept)", purged_cnt, len(cleaned_collected))
+
     # Deduplicate (keep richest record) & partition strictly to selected packs
-    unique = deduplicate_questions([r for r in collected if r.exam in selected_set])
-    log.info("Total collected: %d | After smart deduplication: %d", len(collected), len(unique))
+    unique = deduplicate_questions(cleaned_collected)
+    log.info("Total clean: %d | After smart deduplication: %d", len(cleaned_collected), len(unique))
 
     records_by_exam: dict[str, list[QuestionRecord]] = {exam: [] for exam in selected_packs}
     for rec in unique:
