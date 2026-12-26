@@ -27,6 +27,7 @@ Clustering:
 from __future__ import annotations
 
 import argparse
+import ast
 import csv
 import hashlib
 import importlib.util
@@ -63,7 +64,7 @@ from urllib3.util.retry import Retry
 
 REPO_OWNER = "omkargzp78-design"
 REPO_NAME = "fokused-pyq-db"
-VERSION = os.environ.get("RELEASE_VERSION", "v2.1.0").strip() or "v2.1.0"
+VERSION = os.environ.get("RELEASE_VERSION", "v2.2.0").strip() or "v2.2.0"
 RELEASE_BASE_URL = f"https://github.com/{REPO_OWNER}/{REPO_NAME}/releases/download/{VERSION}"
 
 SCHEMA_VERSION = 2
@@ -870,31 +871,38 @@ def load_hostserver_jee_main() -> list[QuestionRecord]:
                 except Exception as exc:
                     log.debug("Lenient unpickle skip %s: %s", pkl_path.name, exc)
 
-    # 3. Package-aware DataBase() fallback (fixes relative imports inside jee_data_base/)
+    # 3. Safe AST extraction from .py data files (NO importlib / NO executing repo code!)
     if not records:
-        for db_py in repo_dir.rglob("data_base.py"):
-            if ".git" in db_py.parts:
+        for py_path in all_files:
+            if py_path.suffix.lower() != ".py":
                 continue
-            pkg_dir = db_py.parent
-            parent_dir = str(pkg_dir.parent)
-            pkg_name = pkg_dir.name
-            if parent_dir not in sys.path:
-                sys.path.insert(0, parent_dir)
+            rel_hint = str(py_path.relative_to(repo_dir)).replace("\\", "/")
             try:
-                mod = importlib.import_module(f"{pkg_name}.data_base")
-                if hasattr(mod, "DataBase"):
-                    db_obj = mod.DataBase()
-                    for attr in ("chapters", "chapters_dict", "questions", "data"):
-                        if hasattr(db_obj, attr):
-                            for item, h in _iter_objects(getattr(db_obj, attr), attr):
+                src = py_path.read_text(encoding="utf-8", errors="ignore")
+                if len(src) < 40:
+                    continue
+                tree = ast.parse(src, filename=rel_hint)
+                for node in ast.walk(tree):
+                    if isinstance(node, (ast.Dict, ast.List, ast.Tuple)):
+                        # Only attempt literal_eval on top-level assignments / sizable literals
+                        if isinstance(node, ast.List) and len(node.elts) < 1:
+                            continue
+                        try:
+                            val = ast.literal_eval(node)
+                        except (ValueError, SyntaxError, MemoryError, RecursionError):
+                            continue
+                        if isinstance(val, (dict, list, tuple)):
+                            for item, h in _iter_objects(val, rel_hint):
                                 rec = _record_from_generic_dict(item, "jee_main", "hs_jee", h)
                                 if rec:
                                     records.append(rec)
             except Exception as exc:
-                log.warning("HostServer001 package fallback (%s) failed: %s", pkg_name, exc)
-            finally:
-                if parent_dir in sys.path:
-                    sys.path.remove(parent_dir)
+                log.debug("AST skip %s in HostServer001 repo: %s", rel_hint, exc)
+
+    # 4. Also log scanned filenames if still empty so CI logs show exact repo layout
+    if not records:
+        sample_names = [str(p.relative_to(repo_dir)).replace("\\", "/") for p in all_files[:35]]
+        log.info("HostServer001 file sample (0 parsed): %s", sample_names)
 
     # 4. Also inspect zipped/compressed archives inside the repo if still empty
     if not records:
@@ -1099,126 +1107,200 @@ def _record_hf_image_as_webp(repo_id: str, rel_img_path: str, exam: str, tag: st
     return ""
 
 
+def _iter_hf_repo_rows(repo_id: str, config_hint: str = "") -> Iterable[tuple[str, dict[str, Any]]]:
+    """
+    Download and parse raw .parquet / .jsonl / .json data files from a Hugging Face
+    dataset repo via HfApi + hf_hub_download (bypasses datasets.load_dataset feature bugs).
+    """
+    import pyarrow.parquet as pq
+    from huggingface_hub import HfApi, hf_hub_download
+
+    api = HfApi()
+    files = api.list_repo_files(repo_id, repo_type="dataset")
+    data_files = [
+        f for f in files
+        if f.lower().endswith((".parquet", ".jsonl", ".json"))
+        and not f.lower().endswith(("dataset_infos.json", "config.json", "readme.md"))
+        and (not config_hint or config_hint.lower() in f.lower())
+    ]
+    log.info("[HF-RAW] %s matched %d data file(s)%s", repo_id, len(data_files), f" for '{config_hint}'" if config_hint else "")
+    for rel_file in data_files:
+        try:
+            local_path = hf_hub_download(repo_id=repo_id, repo_type="dataset", filename=rel_file)
+            low = rel_file.lower()
+            if low.endswith(".parquet"):
+                table = pq.read_table(local_path)
+                for row in table.to_pylist():
+                    if isinstance(row, dict):
+                        yield rel_file, row
+            elif low.endswith(".jsonl"):
+                with open(local_path, "r", encoding="utf-8", errors="ignore") as f:
+                    for line in f:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        obj = json.loads(line)
+                        if isinstance(obj, dict):
+                            yield rel_file, obj
+            elif low.endswith(".json"):
+                with open(local_path, "r", encoding="utf-8", errors="ignore") as f:
+                    payload = json.load(f)
+                rows = payload if isinstance(payload, list) else (
+                    payload.get("data") or payload.get("questions") or payload.get("train") or []
+                    if isinstance(payload, dict) else []
+                )
+                if isinstance(rows, list):
+                    for obj in rows:
+                        if isinstance(obj, dict):
+                            yield rel_file, obj
+        except Exception as exc:
+            log.warning("[HF-RAW] Skipping %s/%s: %s", repo_id, rel_file, exc)
+
+
 def load_hf_eqourse_jee_main() -> list[QuestionRecord]:
     """
-    [HF-JEE] Ingest eQOURSE/jee-main-questions across all 3 configs
-    (physics, chemistry, mathematics) and train + test splits, including
-    worked solutions -> marking_steps and WebP diagram conversion.
+    [HF-JEE] Ingest the public CC-BY-4.0 jee-main-questions mirror:
+    tries soughed/jee-main-questions first, falls back to Hahho1/jee-main-questions.
+    Handles all 3 configs (physics, chemistry, mathematics) via load_dataset OR raw
+    HfApi/pyarrow/jsonl download fallback if load_dataset fails.
     """
-    repo_id = "eQOURSE/jee-main-questions"
+    candidate_repos = ("soughed/jee-main-questions", "Hahho1/jee-main-questions")
     try:
         from datasets import load_dataset
-    except Exception as exc:
-        log.warning("[HF-JEE] datasets library unavailable for %s: %s", repo_id, exc)
-        return []
+    except Exception:
+        load_dataset = None  # type: ignore[assignment]
 
-    records: list[QuestionRecord] = []
-    img_ok = 0
-    ms_ok = 0
-    for cfg in ("physics", "chemistry", "mathematics"):
-        try:
-            log.info("[HF-JEE] Loading %s config='%s' ...", repo_id, cfg)
-            ds_dict = load_dataset(repo_id, cfg)
-        except Exception as exc:
-            log.warning("[HF-JEE] Failed loading %s (%s): %s", repo_id, cfg, exc)
-            continue
+    def _parse_row(repo_id: str, cfg: str, split_name: str, idx: int, row: dict[str, Any]) -> QuestionRecord | None:
+        qtext = normalize_latex(_safe_str(row.get("question") or row.get("question_text")))
+        if len(qtext) < 10:
+            return None
 
-        cfg_count = 0
-        for split_name in ("train", "test"):
-            if split_name not in ds_dict:
-                continue
-            for idx, row in enumerate(ds_dict[split_name]):
-                if not isinstance(row, dict):
-                    continue
-                qtext = normalize_latex(_safe_str(row.get("question") or row.get("question_text")))
-                if len(qtext) < 10:
-                    continue
+        opts = _extract_flat_options({str(k).lower(): v for k, v in row.items()})
+        if not opts:
+            raw_opts = row.get("options")
+            if isinstance(raw_opts, list) and raw_opts:
+                opts = parse_options(raw_opts)
 
-                opts = _extract_flat_options({str(k).lower(): v for k, v in row.items()})
-                if not opts:
-                    raw_opts = row.get("options")
-                    if isinstance(raw_opts, list) and raw_opts:
-                        opts = parse_options(raw_opts)
+        raw_ans = _safe_str(row.get("answer") or row.get("correct_answer")).strip()
+        qtype_raw = _safe_str(row.get("question_type")).lower()
+        is_numerical = "num" in qtype_raw or "int" in qtype_raw or not opts
+        correct_opt = "" if is_numerical else _normalize_option_letter(raw_ans)
+        qtype = "INTEGER" if is_numerical else "MCQ"
 
-                raw_ans = _safe_str(row.get("answer") or row.get("correct_answer")).strip()
-                qtype_raw = _safe_str(row.get("question_type")).lower()
-                is_numerical = "num" in qtype_raw or "int" in qtype_raw or not opts
-                correct_opt = "" if is_numerical else _normalize_option_letter(raw_ans)
-                qtype = "INTEGER" if is_numerical else "MCQ"
+        subject = normalize_subject(_safe_str(row.get("subject")) or cfg, "jee_main")
+        topic = _safe_str(row.get("topic"))
+        subtopic = _safe_str(row.get("subtopic"))
+        difficulty = _safe_str(row.get("difficulty"))
+        source_paper = _safe_str(row.get("source_paper"))
+        year = extract_year(source_paper or _safe_str(row.get("year")), fallback=0)
+        chapter = normalize_chapter(topic or subtopic or _infer_chapter_from_text(qtext, subject, "General"))
 
-                subject = normalize_subject(_safe_str(row.get("subject")) or cfg, "jee_main")
-                topic = _safe_str(row.get("topic"))
-                subtopic = _safe_str(row.get("subtopic"))
-                difficulty = _safe_str(row.get("difficulty"))
-                source_paper = _safe_str(row.get("source_paper"))
-                year = extract_year(source_paper or _safe_str(row.get("year")), fallback=0)
-                chapter = normalize_chapter(topic or subtopic or _infer_chapter_from_text(qtext, subject, "General"))
+        sol_text = normalize_latex(_safe_str(row.get("solution") or row.get("explanation")))
+        meta_tags = [t for t in (
+            f"Subtopic: {subtopic}" if subtopic else "",
+            f"Difficulty: {difficulty}" if difficulty else "",
+            f"Source: {source_paper}" if source_paper else "",
+        ) if t]
+        if meta_tags:
+            sol_text = f"{sol_text}\n({' | '.join(meta_tags)})".strip() if sol_text else f"({' | '.join(meta_tags)})"
 
-                sol_text = normalize_latex(_safe_str(row.get("solution") or row.get("explanation")))
-                meta_tags = [t for t in (
-                    f"Subtopic: {subtopic}" if subtopic else "",
-                    f"Difficulty: {difficulty}" if difficulty else "",
-                    f"Source: {source_paper}" if source_paper else "",
-                ) if t]
-                if meta_tags:
-                    sol_text = f"{sol_text}\n({' | '.join(meta_tags)})".strip() if sol_text else f"({' | '.join(meta_tags)})"
+        qid = stable_id("hf_jeemain_mirror", cfg, split_name, source_paper, idx, qtext[:120])
+        marking_steps = parse_solution_steps(qid, sol_text, 4) if sol_text else []
 
-                qid = stable_id("hf_eqourse", cfg, split_name, source_paper, idx, qtext[:120])
-                marking_steps = parse_solution_steps(qid, sol_text, 4) if sol_text else []
-                if marking_steps:
-                    ms_ok += 1
+        image_rel = ""
+        q_imgs = row.get("question_images")
+        if isinstance(q_imgs, str) and q_imgs.strip():
+            q_imgs = [q_imgs.strip()]
+        if isinstance(q_imgs, list) and q_imgs:
+            first_img = q_imgs[0]
+            if isinstance(first_img, Image.Image):
+                out_p = MEDIA_DIR / "jee_main" / f"{qid}.webp"
+                if save_image_as_webp(first_img, out_p):
+                    image_rel = f"images/{qid}.webp"
+            elif isinstance(first_img, str):
+                cand_list = [first_img] if "/" in first_img else [f"{cfg}/{first_img}", f"images/{first_img}", f"{cfg}/images/{first_img}"]
+                for cand in cand_list:
+                    image_rel = _record_hf_image_as_webp(repo_id, cand, "jee_main", "jeem_q")
+                    if image_rel:
+                        break
 
-                image_rel = ""
-                q_imgs = row.get("question_images")
-                if isinstance(q_imgs, str) and q_imgs.strip():
-                    q_imgs = [q_imgs.strip()]
-                if isinstance(q_imgs, list) and q_imgs:
-                    first_img = q_imgs[0]
-                    if isinstance(first_img, Image.Image):
-                        out_p = MEDIA_DIR / "jee_main" / f"{qid}.webp"
-                        if save_image_as_webp(first_img, out_p):
-                            image_rel = f"images/{qid}.webp"
-                            img_ok += 1
-                    elif isinstance(first_img, str):
-                        cand = first_img if "/" in first_img else f"{cfg}/{first_img}"
-                        image_rel = _record_hf_image_as_webp(repo_id, cand, "jee_main", "eqourse_q")
+        if not image_rel:
+            s_imgs = row.get("solution_images")
+            if isinstance(s_imgs, str) and s_imgs.strip():
+                s_imgs = [s_imgs.strip()]
+            if isinstance(s_imgs, list) and s_imgs:
+                first_s = s_imgs[0]
+                if isinstance(first_s, str):
+                    for cand_s in ([first_s] if "/" in first_s else [f"{cfg}/{first_s}", f"images/{first_s}", f"{cfg}/images/{first_s}"]):
+                        image_rel = _record_hf_image_as_webp(repo_id, cand_s, "jee_main", "jeem_s")
                         if image_rel:
-                            img_ok += 1
+                            break
 
-                # Convert any referenced solution_images as well so ZIP packs them cleanly if needed
-                s_imgs = row.get("solution_images")
-                if isinstance(s_imgs, list) and s_imgs and not image_rel:
-                    first_s = s_imgs[0]
-                    if isinstance(first_s, str):
-                        cand_s = first_s if "/" in first_s else f"{cfg}/{first_s}"
-                        image_rel = _record_hf_image_as_webp(repo_id, cand_s, "jee_main", "eqourse_s")
-                        if image_rel:
-                            img_ok += 1
+        return QuestionRecord(
+            id=qid,
+            exam="jee_main",
+            subject=subject,
+            chapter=chapter,
+            question_text=qtext,
+            image_url=image_rel,
+            options_json=json.dumps(opts, ensure_ascii=False) if opts else "",
+            correct_answer=correct_opt or raw_ans,
+            correct_option=correct_opt,
+            explanation=clean_whitespace(sol_text),
+            answer_key=raw_ans or correct_opt,
+            year=year,
+            marks=4,
+            qtype=qtype,
+            marking_steps=marking_steps,
+        )
 
-                records.append(
-                    QuestionRecord(
-                        id=qid,
-                        exam="jee_main",
-                        subject=subject,
-                        chapter=chapter,
-                        question_text=qtext,
-                        image_url=image_rel,
-                        options_json=json.dumps(opts, ensure_ascii=False) if opts else "",
-                        correct_answer=correct_opt or raw_ans,
-                        correct_option=correct_opt,
-                        explanation=clean_whitespace(sol_text),
-                        answer_key=raw_ans or correct_opt,
-                        year=year,
-                        marks=4,
-                        qtype=qtype,
-                        marking_steps=marking_steps,
-                    )
-                )
-                cfg_count += 1
-        log.info("[HF-JEE] %s (%s) -> %d questions", repo_id, cfg, cfg_count)
+    for repo_id in candidate_repos:
+        records: list[QuestionRecord] = []
+        img_ok = 0
+        ms_ok = 0
+        for cfg in ("physics", "chemistry", "mathematics"):
+            cfg_count = 0
+            loaded_via_ds = False
+            if load_dataset is not None:
+                try:
+                    log.info("[HF-JEE] Loading %s config='%s' ...", repo_id, cfg)
+                    ds_dict = load_dataset(repo_id, cfg)
+                    loaded_via_ds = True
+                    for split_name in ds_dict.keys():
+                        for idx, row in enumerate(ds_dict[split_name]):
+                            if not isinstance(row, dict):
+                                continue
+                            rec = _parse_row(repo_id, cfg, split_name, idx, row)
+                            if rec:
+                                records.append(rec)
+                                cfg_count += 1
+                                if rec.marking_steps:
+                                    ms_ok += 1
+                                if rec.image_url:
+                                    img_ok += 1
+                except Exception as exc:
+                    log.warning("[HF-JEE] load_dataset failed for %s (%s): %s — trying raw HF files", repo_id, cfg, exc)
+            if not loaded_via_ds or cfg_count == 0:
+                try:
+                    for idx, (rel_file, row) in enumerate(_iter_hf_repo_rows(repo_id, cfg)):
+                        rec = _parse_row(repo_id, cfg, rel_file, idx, row)
+                        if rec:
+                            records.append(rec)
+                            cfg_count += 1
+                            if rec.marking_steps:
+                                ms_ok += 1
+                            if rec.image_url:
+                                img_ok += 1
+                except Exception as exc:
+                    log.warning("[HF-JEE] Raw fallback failed for %s (%s): %s", repo_id, cfg, exc)
+            log.info("[HF-JEE] %s (%s) -> %d questions", repo_id, cfg, cfg_count)
 
-    log.info("[HF-JEE] Source [%s] total -> %d questions (%d with solutions/marking steps, %d WebP images)", repo_id, len(records), ms_ok, img_ok)
-    return records
+        if records:
+            log.info("[HF-JEE] Source [%s] total -> %d questions (%d with solutions/marking steps, %d WebP images)", repo_id, len(records), ms_ok, img_ok)
+            return records
+        log.warning("[HF-JEE] Mirror %s yielded 0 rows — trying fallback mirror", repo_id)
+
+    return []
 
 
 def load_hf_abc8264_jee_chem() -> list[QuestionRecord]:
@@ -1359,6 +1441,7 @@ def load_hf_ck0607_jee_2025() -> list[QuestionRecord]:
         return []
 
     records: list[QuestionRecord] = []
+    logged_keys = False
     try:
         configs = get_dataset_config_names(repo_id) or ["default"]
     except Exception:
@@ -1375,24 +1458,62 @@ def load_hf_ck0607_jee_2025() -> list[QuestionRecord]:
             for idx, row in enumerate(ds):
                 if not isinstance(row, dict):
                     continue
-                lm = {str(k).lower(): v for k, v in row.items()}
-                qtext = normalize_latex(_safe_str(lm.get("question") or lm.get("problem") or lm.get("question_text") or lm.get("text")))
-                if len(qtext) < 10:
+                if not logged_keys:
+                    log.info("[HF-JEE] CK0607 row keys: %s", list(row.keys()))
+                    logged_keys = True
+                lm = {str(k).lower().strip(): v for k, v in row.items()}
+
+                qtext = ""
+                for qk in (
+                    "question", "problem", "question_text", "text", "ques", "q",
+                    "prompt", "statement", "question_latex", "content", "input", "body",
+                ):
+                    val = _safe_str(lm.get(qk)).strip()
+                    if len(val) >= 8:
+                        qtext = normalize_latex(val)
+                        break
+                # Fallback: pick longest informative non-answer/non-solution field if keys are non-standard
+                if not qtext:
+                    skip_sub = ("solution", "explanation", "answer", "option", "choice", "id", "url", "image", "meta")
+                    cands = [
+                        (len(_safe_str(v).strip()), _safe_str(v).strip())
+                        for k, v in lm.items()
+                        if isinstance(v, str) and not any(s in k for s in skip_sub) and len(v.strip()) >= 12
+                    ]
+                    if cands:
+                        cands.sort(reverse=True)
+                        qtext = normalize_latex(cands[0][1])
+                if len(qtext) < 8:
                     continue
+
                 opts = _extract_flat_options(lm)
+                if not opts:
+                    for ok in ("choices", "options_list", "answer_choices"):
+                        parsed_o = parse_options(lm.get(ok))
+                        if parsed_o:
+                            opts = parsed_o
+                            break
                 if not opts:
                     stem, extracted = _parse_mcq_from_prompt(qtext)
                     if extracted:
                         qtext = stem
                         opts = extracted
-                ans_str = _safe_str(lm.get("answer") or lm.get("correct_answer") or lm.get("correct_option")).strip()
+
+                ans_str = ""
+                for ak in ("answer", "correct_answer", "correct_option", "final_answer", "ans", "key", "correct", "solution_key"):
+                    v = _safe_str(lm.get(ak)).strip()
+                    if v:
+                        ans_str = v
+                        break
                 correct_opt = _normalize_option_letter(ans_str) if opts else ""
-                subj_raw = _safe_str(lm.get("subject") or cfg)
+
+                subj_raw = _safe_str(lm.get("subject") or lm.get("section") or lm.get("category") or cfg)
                 subject = normalize_subject(subj_raw, "jee_main")
                 if subject == "General":
                     subject = "Mathematics"
-                sol = normalize_latex(_safe_str(lm.get("solution") or lm.get("explanation")))
-                chapter = normalize_chapter(_safe_str(lm.get("chapter") or lm.get("topic") or _infer_chapter_from_text(qtext, subject, "General")))
+                sol = normalize_latex(_safe_str(lm.get("solution") or lm.get("explanation") or lm.get("reasoning") or lm.get("output")))
+                chapter = normalize_chapter(_safe_str(lm.get("chapter") or lm.get("topic") or lm.get("subtopic") or _infer_chapter_from_text(qtext, subject, "General")))
+                year = extract_year(_safe_str(lm.get("year") or lm.get("shift") or lm.get("paper") or lm.get("date")), fallback=2025)
                 qid = stable_id("hf_ck0607_25", cfg, split_name, idx, qtext[:120])
                 records.append(
                     QuestionRecord(
@@ -1407,7 +1528,7 @@ def load_hf_ck0607_jee_2025() -> list[QuestionRecord]:
                         correct_option=correct_opt,
                         explanation=clean_whitespace(sol),
                         answer_key=ans_str or correct_opt,
-                        year=2025,
+                        year=year,
                         marks=4,
                         qtype="MCQ" if opts else "INTEGER",
                         marking_steps=parse_solution_steps(qid, sol, 4) if sol else [],
@@ -1504,32 +1625,43 @@ def load_hf_neet_dataset() -> list[QuestionRecord]:
 
 
 def load_hf_catchshubham_neet() -> list[QuestionRecord]:
-    """[HF-NEET] Ingest NEET MCQs & explanations from catchshubham/neet-dataset on Hugging Face."""
+    """
+    [HF-NEET] Bypass datasets.load_dataset() completely (avoids Feature type 'Json' error).
+    Uses HfApi().list_repo_files + hf_hub_download + pyarrow.parquet / json / jsonl.
+    Parses both flat columns and chat-message format ([system, user, assistant] + metadata dict).
+    """
     repo_id = "catchshubham/neet-dataset"
     if repo_id.lower() in FORBIDDEN_NEET_REPOS:
         return []
-    try:
-        from datasets import load_dataset
-    except Exception as exc:
-        log.warning("[HF-NEET] datasets library unavailable for %s: %s", repo_id, exc)
-        return []
 
-    log.info("[HF-NEET] Loading Hugging Face dataset %s ...", repo_id)
-    try:
-        ds_dict = load_dataset(repo_id)
-    except Exception as exc:
-        log.warning("[HF-NEET] Failed loading %s: %s", repo_id, exc)
-        return []
-
+    log.info("[HF-NEET] Fetching raw parquet/jsonl/json files for %s via HfApi ...", repo_id)
     records: list[QuestionRecord] = []
-    for split_name, ds in ds_dict.items():
-        for row in ds:
-            if not isinstance(row, dict):
-                continue
+    logged_keys = False
+    try:
+        for idx, (rel_file, row) in enumerate(_iter_hf_repo_rows(repo_id)):
+            if not logged_keys:
+                log.info("[HF-NEET] catchshubham row keys: %s", list(row.keys()))
+                logged_keys = True
+
+            meta = row.get("metadata")
+            if isinstance(meta, str):
+                try:
+                    meta = json.loads(meta)
+                except Exception:
+                    meta = {}
+            if not isinstance(meta, dict):
+                meta = {}
+            lm = {str(k).lower(): v for k, v in row.items()}
+            mm = {str(k).lower(): v for k, v in meta.items()}
+
             qtext = ""
             explanation = ""
-            opts: dict[str, str] = {}
             msgs = row.get("messages") or row.get("conversations")
+            if isinstance(msgs, str):
+                try:
+                    msgs = json.loads(msgs)
+                except Exception:
+                    msgs = None
             if isinstance(msgs, list):
                 for m in msgs:
                     if not isinstance(m, dict):
@@ -1540,23 +1672,30 @@ def load_hf_catchshubham_neet() -> list[QuestionRecord]:
                         qtext = content
                     elif role in {"assistant", "gpt", "model"} and not explanation:
                         explanation = content
+
             if not qtext:
-                qtext = _safe_str(row.get("question") or row.get("prompt") or row.get("instruction") or row.get("input"))
+                qtext = _safe_str(lm.get("question") or mm.get("question") or lm.get("prompt") or lm.get("instruction") or lm.get("input"))
             if not explanation:
-                explanation = _safe_str(row.get("explanation") or row.get("solution") or row.get("response") or row.get("output"))
+                explanation = _safe_str(lm.get("explanation") or mm.get("explanation") or lm.get("solution") or mm.get("solution") or lm.get("response") or lm.get("output"))
 
             qtext = normalize_latex(qtext)
             if len(qtext) < 12:
                 continue
 
-            opts = parse_options(row.get("options") or row.get("choices"))
+            opts = _extract_flat_options(lm) or _extract_flat_options(mm)
+            if not opts:
+                opts = parse_options(lm.get("options") or mm.get("options") or lm.get("choices") or mm.get("choices"))
             if not opts:
                 stem, extracted_opts = _parse_mcq_from_prompt(qtext)
                 if extracted_opts:
                     qtext = stem
                     opts = extracted_opts
 
-            ans_raw = row.get("correct_answer") or row.get("correct_option") or row.get("answer") or ""
+            ans_raw = (
+                lm.get("correct_answer") or mm.get("correct_answer")
+                or lm.get("correct_option") or mm.get("correct_option")
+                or lm.get("answer") or mm.get("answer") or ""
+            )
             ans_str = _safe_str(ans_raw).strip()
             correct_opt = _normalize_option_letter(ans_str)
             if not correct_opt and explanation:
@@ -1564,15 +1703,15 @@ def load_hf_catchshubham_neet() -> list[QuestionRecord]:
                 if m_ans:
                     correct_opt = m_ans.group(1).upper()
 
-            subject = normalize_subject(_safe_str(row.get("subject")), "neet_ug")
-            ch_raw = row.get("chapter") or row.get("topic")
+            subject = normalize_subject(_safe_str(lm.get("subject") or mm.get("subject")), "neet_ug")
+            ch_raw = lm.get("chapter") or mm.get("chapter") or lm.get("topic") or mm.get("topic")
             if isinstance(ch_raw, list) and ch_raw:
                 ch_raw = ch_raw[0]
             chapter = normalize_chapter(_safe_str(ch_raw or "General"))
             if chapter == "General":
                 chapter = _infer_chapter_from_text(qtext, subject, "General")
-            year = extract_year(_safe_str(row.get("year") or qtext), fallback=0)
-            qid = stable_id("hf_catchshubham", split_name, year, qtext)
+            year = extract_year(_safe_str(lm.get("year") or mm.get("year") or qtext), fallback=0)
+            qid = stable_id("hf_catchshubham", rel_file, idx, year, qtext[:120])
             marking_steps = parse_solution_steps(qid, explanation, 4) if explanation else []
 
             records.append(
@@ -1594,8 +1733,10 @@ def load_hf_catchshubham_neet() -> list[QuestionRecord]:
                     marking_steps=marking_steps,
                 )
             )
+    except Exception as exc:
+        log.warning("[HF-NEET] Failed loading %s via raw parquet/json: %s", repo_id, exc)
 
-    log.info("[HF-NEET] Source [catchshubham/neet-dataset] -> %d NEET UG questions", len(records))
+    log.info("[HF-NEET] Source [catchshubham/neet-dataset (raw parquet/json)] -> %d NEET UG questions", len(records))
     return records
 
 
@@ -1669,10 +1810,12 @@ def load_hf_joyboseroy_neet() -> list[QuestionRecord]:
 
 def load_hf_nalanda_bench(target_exam: str | None = None) -> list[QuestionRecord]:
     """
-    Ingest JEE/NEET benchmark MCQs from Nalandadata/NalandaJEENEETBench
-    (gracefully falls back to Nalandadata/NalandaJEENEETBench-sample if main repo is gated).
-    For NEET UG, filters benchmark & train_sample splits strictly to Physics/Chemistry/Biology.
+    Ingest JEE/NEET benchmark MCQs from Nalandadata/NalandaJEENEETBench ONLY when
+    HF_TOKEN is set (prevents gated-dataset error spam in unauthenticated CI runs).
     """
+    if not os.getenv("HF_TOKEN"):
+        log.info("[HF-NALANDA] Skipping gated NalandaJEENEETBench (HF_TOKEN not set)")
+        return []
     try:
         from datasets import load_dataset
     except Exception as exc:
