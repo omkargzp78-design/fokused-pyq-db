@@ -292,6 +292,7 @@ class ConceptAnalytics:
 # Utilities
 # ---------------------------------------------------------------------------
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import time
 
 def make_http_session(retries: int = 3, backoff: float = 1.5) -> requests.Session:
@@ -309,8 +310,14 @@ def make_http_session(retries: int = 3, backoff: float = 1.5) -> requests.Sessio
     return session
 
 
-CBSE_REQUEST_TIMEOUT = (10, 18)  # Strict connect/read timeout (<=20s) for cbse.gov.in
-CBSE_STREAM_DEADLINE_SEC = 20.0  # Hard wall-clock cap per PDF/ZIP download
+CBSE_REQUEST_TIMEOUT = (8, 15)          # Strict 15s HTTP read timeout for cbse.gov.in
+CBSE_STREAM_DEADLINE_SEC = 15.0         # Hard wall-clock cap per PDF/ZIP download
+CBSE_PDF_MAX_BYTES = 15 * 1024 * 1024   # Skip corrupted/huge PDFs & ZIPs > 15 MB
+CBSE_PDF_PARSE_TIMEOUT_SEC = 25.0       # Per-PDF MuPDF parsing time limit
+CBSE_BOARD_MIN_YEAR = 2019              # Focus Board QP/MS on 2019–2026 syllabus
+CBSE_MS_TIME_BUDGET_SEC = 20 * 60       # Hard 20-minute budget on CBSE Marking Schemes
+CBSE_QP_TIME_BUDGET_SEC = 25 * 60       # Hard 25-minute budget on CBSE Board Question Papers
+CBSE_DOWNLOAD_WORKERS = 6               # Concurrent PDF/ZIP downloads
 
 
 def slugify(text: str, max_len: int = 32) -> str:
@@ -1494,7 +1501,7 @@ def load_hf_jee_neet_benchmark() -> list[QuestionRecord]:
 # ---------------------------------------------------------------------------
 
 def download_pdf(session: requests.Session, url: str, dest: Path, timeout: tuple[int, int] = CBSE_REQUEST_TIMEOUT) -> Path | None:
-    if dest.exists() and dest.stat().st_size > 1024:
+    if dest.exists() and 1024 < dest.stat().st_size <= CBSE_PDF_MAX_BYTES:
         return dest
     dest.parent.mkdir(parents=True, exist_ok=True)
     deadline = time.monotonic() + CBSE_STREAM_DEADLINE_SEC
@@ -1506,12 +1513,21 @@ def download_pdf(session: requests.Session, url: str, dest: Path, timeout: tuple
             ctype = resp.headers.get("Content-Type", "").lower()
             if "pdf" not in ctype and not url.lower().endswith(".pdf"):
                 return None
+            clen = resp.headers.get("Content-Length")
+            if clen and clen.isdigit() and int(clen) > CBSE_PDF_MAX_BYTES:
+                log.info("Skipping huge PDF (>15 MB): %s", url)
+                return None
+            total_written = 0
             with dest.open("wb") as f:
                 for chunk in resp.iter_content(chunk_size=65536):
                     if time.monotonic() > deadline:
-                        log.info("Timeout guard skipped slow PDF (%s)", url)
-                        raise TimeoutError("PDF download exceeded 20s wall-clock cap")
+                        log.info("Timeout guard skipped slow PDF (>15s): %s", url)
+                        raise TimeoutError("PDF download exceeded 15s wall-clock cap")
                     if chunk:
+                        total_written += len(chunk)
+                        if total_written > CBSE_PDF_MAX_BYTES:
+                            log.info("Skipping oversized streaming PDF (>15 MB): %s", url)
+                            raise ValueError("PDF exceeded 15 MB cap")
                         f.write(chunk)
         if dest.stat().st_size < 2048:
             dest.unlink(missing_ok=True)
@@ -1534,6 +1550,7 @@ def extract_pdf_questions_and_media(
     """
     Extract text (with inline LaTeX normalization + RapidOCR fallback for scanned
     image-only pages) and compressed WebP diagrams from an official PDF using PyMuPDF.
+    Skips PDFs > 15 MB, enforces a per-PDF time guard, and catches all MuPDF/zlib errors.
     """
     questions: list[QuestionRecord] = []
     ms_by_qnum: dict[int, list[MarkingStep]] = {}
@@ -1541,47 +1558,65 @@ def extract_pdf_questions_and_media(
     page_images: dict[int, list[str]] = defaultdict(list)
 
     try:
+        if not pdf_path.exists() or pdf_path.stat().st_size > CBSE_PDF_MAX_BYTES:
+            log.info("Skipping oversized/missing PDF (>15 MB): %s", pdf_path.name)
+            return questions, ms_by_qnum
         doc = fitz.open(pdf_path)
     except Exception as exc:
         log.warning("PyMuPDF failed opening %s: %s", pdf_path.name, exc)
         return questions, ms_by_qnum
 
+    parse_deadline = time.monotonic() + CBSE_PDF_PARSE_TIMEOUT_SEC
     try:
         for page_idx, page in enumerate(doc):
-            page_text = (page.get_text("text") or "").strip()
+            if time.monotonic() > parse_deadline:
+                log.info("Per-PDF parse timeout reached (%ss) on %s — keeping %d pages parsed", CBSE_PDF_PARSE_TIMEOUT_SEC, pdf_path.name, len(full_pages))
+                break
+            try:
+                page_text = (page.get_text("text") or "").strip()
 
-            if len(page_text) < 40 and page.get_images(full=False):
-                try:
-                    pix = page.get_pixmap(dpi=150, colorspace=fitz.csRGB)
-                    with Image.open(io.BytesIO(pix.tobytes("png"))) as scan_img:
-                        ocr_txt = run_ocr_on_image(scan_img)
-                        if len(ocr_txt) > len(page_text):
-                            page_text = ocr_txt
-                except Exception:
-                    pass
+                if len(page_text) < 40 and page.get_images(full=False) and time.monotonic() < parse_deadline:
+                    try:
+                        pix = page.get_pixmap(dpi=150, colorspace=fitz.csRGB)
+                        with Image.open(io.BytesIO(pix.tobytes("png"))) as scan_img:
+                            ocr_txt = run_ocr_on_image(scan_img)
+                            if len(ocr_txt) > len(page_text):
+                                page_text = ocr_txt
+                    except Exception:
+                        pass
 
-            full_pages.append((page_idx, page_text))
+                full_pages.append((page_idx, page_text))
 
-            if is_marking_scheme:
-                continue
-
-            # Extract embedded diagrams/images on the page and compress to WebP
-            for img_idx, img_info in enumerate(page.get_images(full=True)):
-                xref = img_info[0]
-                try:
-                    extracted = doc.extract_image(xref)
-                    raw_bytes = extracted.get("image")
-                    if not raw_bytes:
-                        continue
-                    with Image.open(io.BytesIO(raw_bytes)) as pil_img:
-                        img_id = stable_id(f"{exam}_img", pdf_path.stem, page_idx, img_idx, xref)
-                        out_path = MEDIA_DIR / exam / f"{img_id}.webp"
-                        if save_image_as_webp(pil_img, out_path):
-                            page_images[page_idx].append(f"images/{img_id}.webp")
-                except Exception:
+                if is_marking_scheme:
                     continue
+
+                # Extract embedded diagrams/images on the page and compress to WebP
+                for img_idx, img_info in enumerate(page.get_images(full=True)):
+                    if time.monotonic() > parse_deadline:
+                        break
+                    xref = img_info[0]
+                    try:
+                        extracted = doc.extract_image(xref)
+                        raw_bytes = extracted.get("image")
+                        if not raw_bytes:
+                            continue
+                        with Image.open(io.BytesIO(raw_bytes)) as pil_img:
+                            img_id = stable_id(f"{exam}_img", pdf_path.stem, page_idx, img_idx, xref)
+                            out_path = MEDIA_DIR / exam / f"{img_id}.webp"
+                            if save_image_as_webp(pil_img, out_path):
+                                page_images[page_idx].append(f"images/{img_id}.webp")
+                    except Exception:
+                        continue
+            except Exception as exc:
+                log.debug("Skipping corrupted page %d in %s: %s", page_idx, pdf_path.name, exc)
+                continue
+    except Exception as exc:
+        log.warning("Corrupted/zlib error while reading %s: %s", pdf_path.name, exc)
     finally:
-        doc.close()
+        try:
+            doc.close()
+        except Exception:
+            pass
 
     # Build combined text with page markers so diagrams map to their question's page
     q_split_re = re.compile(
@@ -1704,7 +1739,7 @@ def _detect_cbse_exam(text: str) -> str | None:
 
 
 def _download_archive_pdfs(session: requests.Session, url: str, dest_dir: Path) -> list[Path]:
-    """Download a PDF or extract all PDFs inside a CBSE .zip archive with strict 20s timeout guard."""
+    """Download a PDF or extract PDFs inside a CBSE .zip archive (15s timeout, 15 MB PDF cap)."""
     low = url.lower()
     fname = Path(urlparse(url).path).name or "archive.bin"
     if low.endswith(".pdf"):
@@ -1715,16 +1750,25 @@ def _download_archive_pdfs(session: requests.Session, url: str, dest_dir: Path) 
         if not (zip_path.exists() and zip_path.stat().st_size > 1024):
             dest_dir.mkdir(parents=True, exist_ok=True)
             deadline = time.monotonic() + CBSE_STREAM_DEADLINE_SEC
+            max_zip_bytes = CBSE_PDF_MAX_BYTES * 3  # allow multi-paper ZIPs while skipping giant blobs
             try:
                 with session.get(url, timeout=CBSE_REQUEST_TIMEOUT, stream=True) as resp:
                     if resp.status_code != 200:
                         return []
+                    clen = resp.headers.get("Content-Length")
+                    if clen and clen.isdigit() and int(clen) > max_zip_bytes:
+                        log.info("Skipping huge ZIP (>45 MB): %s", url)
+                        return []
+                    written = 0
                     with zip_path.open("wb") as f:
                         for chunk in resp.iter_content(chunk_size=65536):
                             if time.monotonic() > deadline:
-                                log.info("Timeout guard skipped slow ZIP (%s)", url)
-                                raise TimeoutError("ZIP download exceeded 20s wall-clock cap")
+                                log.info("Timeout guard skipped slow ZIP (>15s): %s", url)
+                                raise TimeoutError("ZIP download exceeded 15s wall-clock cap")
                             if chunk:
+                                written += len(chunk)
+                                if written > max_zip_bytes:
+                                    raise ValueError("ZIP exceeded cap")
                                 f.write(chunk)
             except Exception as exc:
                 log.debug("ZIP download failed/skipped (%s): %s", url, exc)
@@ -1737,6 +1781,10 @@ def _download_archive_pdfs(session: requests.Session, url: str, dest_dir: Path) 
                 for member in zf.namelist():
                     if not member.lower().endswith(".pdf"):
                         continue
+                    info = zf.getinfo(member)
+                    if info.file_size > CBSE_PDF_MAX_BYTES:
+                        log.info("Skipping oversized PDF inside ZIP (>15 MB): %s", member)
+                        continue
                     safe_name = Path(member).name
                     if not safe_name:
                         continue
@@ -1745,7 +1793,7 @@ def _download_archive_pdfs(session: requests.Session, url: str, dest_dir: Path) 
                         target.parent.mkdir(parents=True, exist_ok=True)
                         with zf.open(member) as src, target.open("wb") as dst:
                             shutil.copyfileobj(src, dst)
-                    if target.stat().st_size >= 2048:
+                    if 2048 <= target.stat().st_size <= CBSE_PDF_MAX_BYTES:
                         out_pdfs.append(target)
         except Exception as exc:
             log.debug("ZIP extract failed (%s): %s", zip_path.name, exc)
@@ -1785,77 +1833,118 @@ def _discover_cbse_sqp_pages(session: requests.Session) -> dict[str, list[tuple[
     }
 
 
+def _collect_cbse_archive_tasks(session: requests.Session, index_url: str, min_year: int) -> list[tuple[str, str, str, int, str]]:
+    """Collect (href, exam, subject, year, kind) tasks from a cbse.gov.in archive page."""
+    tasks: list[tuple[str, str, str, int, str]] = []
+    seen_urls: set[str] = set()
+    resp = session.get(index_url, timeout=CBSE_REQUEST_TIMEOUT)
+    if resp.status_code != 200:
+        return tasks
+    soup = BeautifulSoup(resp.text, "lxml")
+    for a_tag in soup.find_all("a", href=True):
+        href = urljoin(index_url, a_tag["href"].strip())
+        if href in seen_urls or not (href.lower().endswith(".pdf") or href.lower().endswith(".zip")):
+            continue
+        row_text = a_tag.find_parent("tr").get_text(" ", strip=True) if a_tag.find_parent("tr") else ""
+        prev_h = a_tag.find_previous(["h1", "h2", "h3", "h4", "strong"])
+        heading_ctx = prev_h.get_text(" ", strip=True) if prev_h else ""
+        ctx = f"{heading_ctx} {row_text} {a_tag.get_text(' ', strip=True)} {href}"
+        year = extract_year(ctx, 0)
+        if not (min_year <= year <= CBSE_MAX_YEAR):
+            continue
+        exam = _detect_cbse_exam(ctx)
+        subject = _match_cbse_subject(ctx)
+        if not exam or not subject:
+            continue
+        seen_urls.add(href)
+        kind = "COMP" if any(k in ctx.lower() for k in ("compt", "compartment", "supplementary")) else "MAIN"
+        tasks.append((href, exam, subject, year, kind))
+    return tasks
+
+
+def _download_worker(item: tuple[str, str, str, int, str], folder_tag: str) -> tuple[tuple[str, str, str, int, str], list[Path]]:
+    """Thread-safe worker downloading a single CBSE archive PDF/ZIP with 15s HTTP timeout."""
+    href, exam, subject, year, kind = item
+    local_sess = make_http_session(retries=1, backoff=0.3)
+    try:
+        pdfs = _download_archive_pdfs(local_sess, href, PDF_DIR / f"{exam}_{folder_tag}_{year}_{kind.lower()}")
+        return item, pdfs
+    except Exception:
+        return item, []
+    finally:
+        local_sess.close()
+
+
 def _scrape_cbse_board_archive(session: requests.Session) -> tuple[list[QuestionRecord], dict[tuple[str, str, int, str], dict[int, list[MarkingStep]]]]:
     """
     Scrape Main & Compartment board question papers and official marking schemes
-    from cbse.gov.in (2015–2026). Handles both PDF links and ZIP archives.
+    from cbse.gov.in (2019–2026) with concurrent downloads (6 workers, 15s timeout),
+    hard time budgets (20m MS / 25m QP), and progress logs every 10 PDFs.
     """
     records: list[QuestionRecord] = []
     ms_index: dict[tuple[str, str, int, str], dict[int, list[MarkingStep]]] = {}
 
+    # --- Phase 1: CBSE Marking Schemes (hard 20-minute wall-clock budget) ---
+    ms_start = time.monotonic()
+    ms_deadline = ms_start + CBSE_MS_TIME_BUDGET_SEC
+    ms_pdfs_done = 0
     try:
-        log.info("Scanning CBSE Board Marking Schemes archive: %s", CBSE_BOARD_MS_URL)
-        resp = session.get(CBSE_BOARD_MS_URL, timeout=CBSE_REQUEST_TIMEOUT)
-        if resp.status_code == 200:
-            soup = BeautifulSoup(resp.text, "lxml")
-            for a_tag in soup.find_all("a", href=True):
-                href = urljoin(CBSE_BOARD_MS_URL, a_tag["href"].strip())
-                if not (href.lower().endswith(".pdf") or href.lower().endswith(".zip")):
+        log.info("Scanning CBSE Board Marking Schemes archive (2019–2026, budget 20m): %s", CBSE_BOARD_MS_URL)
+        ms_tasks = _collect_cbse_archive_tasks(session, CBSE_BOARD_MS_URL, CBSE_BOARD_MIN_YEAR)
+        log.info("[CBSE MS] Found %d archive links (2019–2026) — downloading with %d workers", len(ms_tasks), CBSE_DOWNLOAD_WORKERS)
+        pool = ThreadPoolExecutor(max_workers=CBSE_DOWNLOAD_WORKERS)
+        try:
+            futs = [pool.submit(_download_worker, t, "board_ms") for t in ms_tasks]
+            for fut in as_completed(futs):
+                if time.monotonic() >= ms_deadline:
+                    log.warning("[CBSE MS] 20-minute time budget reached after %d PDFs — proceeding cleanly!", ms_pdfs_done)
+                    pool.shutdown(wait=False, cancel_futures=True)
+                    break
+                try:
+                    (_, exam, subject, year, kind), pdfs = fut.result()
+                except Exception:
                     continue
-                row_text = a_tag.find_parent("tr").get_text(" ", strip=True) if a_tag.find_parent("tr") else ""
-                heading_ctx = ""
-                prev_h = a_tag.find_previous(["h1", "h2", "h3", "h4", "strong"])
-                if prev_h:
-                    heading_ctx = prev_h.get_text(" ", strip=True)
-                ctx = f"{heading_ctx} {row_text} {a_tag.get_text(' ', strip=True)} {href}"
-                year = extract_year(ctx, 0)
-                if not (CBSE_MIN_YEAR <= year <= CBSE_MAX_YEAR):
-                    continue
-                exam = _detect_cbse_exam(ctx)
-                subject = _match_cbse_subject(ctx)
-                if not exam or not subject:
-                    continue
-                kind = "COMP" if any(k in ctx.lower() for k in ("compt", "compartment", "supplementary")) else "MAIN"
-                pdfs = _download_archive_pdfs(session, href, PDF_DIR / f"{exam}_board_ms_{year}_{kind.lower()}")
                 for pdf_path in pdfs:
+                    if time.monotonic() >= ms_deadline:
+                        break
                     _, ms_map = extract_pdf_questions_and_media(
                         pdf_path, exam, subject, year, is_marking_scheme=True, paper_kind=kind
                     )
                     if ms_map:
                         ms_index[(exam, subject, year, kind)] = ms_map
+                    ms_pdfs_done += 1
+                    if ms_pdfs_done % 10 == 0:
+                        elapsed_m = (time.monotonic() - ms_start) / 60.0
+                        log.info("[CBSE MS] Processed %d PDFs (%d MS sets) in %.1fm / 20.0m", ms_pdfs_done, len(ms_index), elapsed_m)
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
     except Exception as exc:
-        log.warning("CBSE Board Marking Scheme scan failed: %s", exc)
+        log.warning("CBSE Board Marking Scheme scan stopped safely: %s", exc)
 
-    seen_urls: set[str] = set()
+    # --- Phase 2: CBSE Board Question Papers (hard 25-minute wall-clock budget) ---
+    qp_start = time.monotonic()
+    qp_deadline = qp_start + CBSE_QP_TIME_BUDGET_SEC
+    qp_pdfs_done = 0
     try:
-        log.info("Scanning CBSE Board Question Papers archive (Main & Compartment 2015-2026): %s", CBSE_BOARD_QP_URL)
-        resp = session.get(CBSE_BOARD_QP_URL, timeout=CBSE_REQUEST_TIMEOUT)
-        if resp.status_code == 200:
-            soup = BeautifulSoup(resp.text, "lxml")
-            for a_tag in soup.find_all("a", href=True):
-                href = urljoin(CBSE_BOARD_QP_URL, a_tag["href"].strip())
-                if href in seen_urls:
+        log.info("Scanning CBSE Board Question Papers archive (2019–2026, budget 25m): %s", CBSE_BOARD_QP_URL)
+        qp_tasks = _collect_cbse_archive_tasks(session, CBSE_BOARD_QP_URL, CBSE_BOARD_MIN_YEAR)
+        log.info("[CBSE QP] Found %d archive links (2019–2026) — downloading with %d workers", len(qp_tasks), CBSE_DOWNLOAD_WORKERS)
+        pool = ThreadPoolExecutor(max_workers=CBSE_DOWNLOAD_WORKERS)
+        try:
+            futs = [pool.submit(_download_worker, t, "board_qp") for t in qp_tasks]
+            for fut in as_completed(futs):
+                if time.monotonic() >= qp_deadline:
+                    log.warning("[CBSE QP] 25-minute time budget reached after %d PDFs (%d questions kept) — proceeding to SQLite build!", qp_pdfs_done, len(records))
+                    pool.shutdown(wait=False, cancel_futures=True)
+                    break
+                try:
+                    (_, exam, subject, year, kind), pdfs = fut.result()
+                except Exception:
                     continue
-                if not (href.lower().endswith(".pdf") or href.lower().endswith(".zip")):
-                    continue
-                row_text = a_tag.find_parent("tr").get_text(" ", strip=True) if a_tag.find_parent("tr") else ""
-                heading_ctx = ""
-                prev_h = a_tag.find_previous(["h1", "h2", "h3", "h4", "strong"])
-                if prev_h:
-                    heading_ctx = prev_h.get_text(" ", strip=True)
-                ctx = f"{heading_ctx} {row_text} {a_tag.get_text(' ', strip=True)} {href}"
-                year = extract_year(ctx, 0)
-                if not (CBSE_MIN_YEAR <= year <= CBSE_MAX_YEAR):
-                    continue
-                exam = _detect_cbse_exam(ctx)
-                subject = _match_cbse_subject(ctx)
-                if not exam or not subject:
-                    continue
-                seen_urls.add(href)
-                kind = "COMP" if any(k in ctx.lower() for k in ("compt", "compartment", "supplementary")) else "MAIN"
-                pdfs = _download_archive_pdfs(session, href, PDF_DIR / f"{exam}_board_qp_{year}_{kind.lower()}")
                 ms_map = ms_index.get((exam, subject, year, kind), {})
                 for pdf_path in pdfs:
+                    if time.monotonic() >= qp_deadline:
+                        break
                     qs, _ = extract_pdf_questions_and_media(
                         pdf_path, exam, subject, year, is_marking_scheme=False, paper_kind=kind
                     )
@@ -1871,10 +1960,16 @@ def _scrape_cbse_board_archive(session: requests.Session) -> tuple[list[Question
                                 for s in ms_map[idx]
                             ]
                     records.extend(qs)
+                    qp_pdfs_done += 1
+                    if qp_pdfs_done % 10 == 0:
+                        elapsed_m = (time.monotonic() - qp_start) / 60.0
+                        log.info("[CBSE QP] Processed %d PDFs (%d questions extracted) in %.1fm / 25.0m", qp_pdfs_done, len(records), elapsed_m)
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
     except Exception as exc:
-        log.warning("CBSE Board Question Paper scan failed: %s", exc)
+        log.warning("CBSE Board Question Paper scan stopped safely: %s", exc)
 
-    log.info("Source [Official CBSE Board Main/Compartment 2015-2026] -> %d questions (%d MS sets)", len(records), len(ms_index))
+    log.info("Source [Official CBSE Board Main/Compartment 2019–2026] -> %d questions (%d QP PDFs, %d MS PDFs, %d MS sets)", len(records), qp_pdfs_done, ms_pdfs_done, len(ms_index))
     return records, ms_index
 
 
