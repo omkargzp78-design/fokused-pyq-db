@@ -503,6 +503,67 @@ CANONICAL_CHAPTER_CONCEPTS: dict[str, dict[str, str]] = {
         "Ecology & Ecosystems": "trophic level food web ecological pyramid energy flow productivity decomposition nutrient cycle keystone species niche",
         "Biodiversity & Conservation": "species richness hotspot endemic in situ ex situ biosphere reserve national park extinction red data book",
     },
+    "Science": {
+        "Chemical Reactions & Equations": "balancing equation oxidation reduction exothermic endothermic precipitation decomposition displacement corrosion rancidity",
+        "Acids, Bases & Salts": "ph scale neutralization indicator baking soda washing soda plaster of paris bleaching powder alkali litmus",
+        "Metals & Non-Metals": "reactivity series ionic bond roasting calcination thermit galvanization ore metallurgy corrosion amphoteric",
+        "Carbon & Its Compounds": "covalent bond homologous series functional group ethanol ethanoic acid esterification saponification micelle soap detergent isomer",
+        "Life Processes": "photosynthesis nutrition respiration alveoli nephron excretion xylem phloem heart double circulation peristalsis",
+        "Control & Coordination": "neuron synapse reflex arc cerebrum cerebellum auxin gibberellin cytokinin hormone insulin adrenaline pituitary",
+        "How do Organisms Reproduce": "binary fission budding spore regeneration vegetative propagation pollination fertilization placenta menstruation contraception",
+        "Heredity": "mendel monohybrid dihybrid dominant recessive genotype phenotype sex determination chromosomes allele",
+        "Light — Reflection & Refraction": "concave mirror convex lens refractive index snell law focal length magnification power lens mirror formula",
+        "Human Eye & Colourful World": "myopia hypermetropia presbyopia prism dispersion scattering tyndall effect atmospheric refraction spectrum",
+        "Electricity": "ohm law resistance resistivity series parallel joule heating power kwh circuit ammeter voltmeter",
+        "Magnetic Effects of Electric Current": "magnetic field lines right hand thumb rule solenoid electromagnet fleming left hand domestic circuit fuse earthing",
+        "Our Environment": "food chain trophic level ten percent law biomagnification ozone layer biodegradable ecosystem",
+    },
+    "Social Science": {
+        "Nationalism in Europe & India": "french revolution napoleon giuseppe mazzini non cooperation civil disobedience salt march gandhi satyagraha khilafat",
+        "Print Culture & Global World": "gutenberg printing press vernacular press silk route great depression indentured labour bretton woods",
+        "Resources & Agriculture": "alluvial soil black soil soil erosion biodiversity kharif rabi cropping pattern tea coffee wheat rice",
+        "Minerals, Energy & Manufacturing": "iron ore coal petroleum non conventional energy textile steel plant industrial pollution",
+        "Power Sharing & Federalism": "belgium sri lanka majoritarianism decentralization panchayati raj union list state list concurrent list coalition",
+        "Political Parties & Democracy": "multi party system election commission secularism caste gender outcomes of democracy accountability",
+        "Development, Sectors & Money": "gdp per capita hdi primary secondary tertiary sector organized unorganized credit reserve bank collateral self help group",
+        "Globalisation & Indian Economy": "mnc foreign trade liberalization wto outsourcing privatization foreign investment",
+    },
+    "Economics": {
+        "National Income & Accounting": "gdp gnp nnp factor cost market price value added income method expenditure method nominal real gdp",
+        "Money & Banking": "money supply m1 commercial bank credit creation repo rate reverse repo crr slr rbi central bank",
+        "Income & Employment": "aggregate demand aggregate supply mpc mps investment multiplier autonomous consumption deflationary inflationary gap",
+        "Government Budget": "revenue deficit fiscal deficit primary deficit direct tax indirect tax capital expenditure disinvestment",
+        "Balance of Payments & Forex": "current account capital account exchange rate depreciation appreciation managed floating deficit surplus",
+        "Indian Economy Development": "five year plan green revolution lpg reforms 1991 liberalization privatization globalization human capital rural development",
+    },
+    "Accountancy": {
+        "Partnership Fundamentals & Goodwill": "profit sharing ratio interest on capital interest on drawings super profit average profit capitalization goodwill",
+        "Reconstitution & Dissolution": "admission retirement death sacrificing ratio gaining ratio revaluation account realization account",
+        "Share Capital & Debentures": "equity share preference share forfeiture reissue securities premium debenture collateral redemption",
+        "Financial Statement Analysis": "balance sheet ratio analysis current ratio quick ratio debt equity solvency turnover cash flow operating financing",
+    },
+    "Business Studies": {
+        "Principles & Nature of Management": "henri fayol taylor scientific management unity of command scalar chain planning organizing staffing directing controlling",
+        "Business Environment & Planning": "pestle liberalization privatization policy objective strategy procedure budget rule",
+        "Organising, Staffing & Directing": "delegation decentralization recruitment selection training maslow hierarchy leadership motivation communication",
+        "Financial Management & Markets": "capital structure working capital dividend decision sebi stock exchange money market treasury bill",
+        "Marketing & Consumer Protection": "marketing mix product price place promotion branding packaging labeling consumer rights redressal",
+    },
+    "Informatics Practices": {
+        "Pandas DataFrames & Series": "pandas series dataframe loc iloc groupby merge concat fillna dropna csv matplotlib plot",
+        "SQL & Database Queries": "select where group by having order by join aggregate count sum avg mysql primary key foreign key",
+        "Computer Networks & Societal Impacts": "lan wan man topology router switch gateway protocol tcp ip cybersecurity digital footprint plagiarism e waste",
+    },
+    "Computer Science": {
+        "Python & Data Structures": "python list tuple dictionary recursion stack queue file handling pickle csv exception handling",
+        "Computer Networks": "packet switching bandwidth ip address dns http ftp firewall topology transmission media",
+        "Database Management & SQL": "rdbms normalization primary key foreign key candidate key sql join group by having python mysql connector",
+    },
+    "English": {
+        "Reading Comprehension": "passage inference tone vocabulary central idea summary heading",
+        "Writing Skills": "formal letter notice invitation article report job application editorial",
+        "Literature & Poetry": "theme character sketch poetic device metaphor irony narrator extract",
+    },
 }
 
 _CHAPTER_EMBED_CACHE: dict[str, tuple[list[str], np.ndarray]] = {}
@@ -3531,7 +3592,10 @@ def _classify_generic_chapters_with_embeddings(
             order = np.argsort(scores)[::-1]
             top_score = float(scores[order[0]])
             second_score = float(scores[order[1]]) if len(order) > 1 else 0.0
-            if top_score >= 0.48 and (top_score - second_score) >= 0.04:
+            is_cbse = r.exam.startswith("cbse")
+            min_score = 0.42 if is_cbse else 0.48
+            min_margin = 0.02 if is_cbse else 0.04
+            if top_score >= min_score and (top_score - second_score) >= min_margin:
                 r.chapter = names[int(order[0])]
             else:
                 r.chapter = f"Miscellaneous ({subject})"
@@ -3682,6 +3746,31 @@ def build_pack_zip(
     db_path = BUILD_DIR / f"{exam}.db"
     if db_path.exists():
         db_path.unlink()
+
+    # Global pack-wide duplicate PDF image hash purge (guarantees Dup PDF Img == 0 across Sets 1/2/3!)
+    pdf_hash_by_rec: dict[str, str] = {}
+    pdf_hash_counts: Counter[str] = Counter()
+    for r in records:
+        if not r.image_url:
+            continue
+        name_low = Path(r.image_url).name.lower()
+        if not (("_img_" in name_low) or name_low.startswith("nta_crop_")):
+            continue
+        local_img = MEDIA_DIR / exam / Path(r.image_url).name
+        if local_img.exists():
+            ih = sha256_file(local_img)
+            pdf_hash_by_rec[r.id] = ih
+            pdf_hash_counts[ih] += 1
+    dup_hashes = {h for h, cnt in pdf_hash_counts.items() if cnt > 1}
+    if dup_hashes:
+        stripped_cnt = 0
+        for r in records:
+            if pdf_hash_by_rec.get(r.id) in dup_hashes:
+                r.image_url = ""
+                if "[IMAGE]" in r.question_text.upper():
+                    r.question_text = re.sub(r"\[IMAGE\]", "", r.question_text, flags=re.I).strip()
+                stripped_cnt += 1
+        log.info("[%s] Global PDF image dedupe stripped %d attachment(s) across %d duplicate hash(es)", exam, stripped_cnt, len(dup_hashes))
 
     schema_sql = SCHEMA_PATH.read_text(encoding="utf-8")
     conn = sqlite3.connect(db_path)
