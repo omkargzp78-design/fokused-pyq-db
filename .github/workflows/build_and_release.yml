@@ -4,10 +4,22 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "GitHub Release tag to create or update"
+        description: "New GitHub Release tag to publish (keeps v2.0.0 intact)"
         required: false
-        default: "v2.0.0"
+        default: "v2.1.0"
         type: string
+      target_pack:
+        description: "Which pack(s) to rebuild (untouched packs carry forward from v2.0.0)"
+        required: false
+        default: "jee_and_neet"
+        type: choice
+        options:
+          - jee_and_neet
+          - all
+          - jee_main
+          - neet_ug
+          - cbse_12
+          - cbse_10
 
 permissions:
   contents: write
@@ -18,10 +30,38 @@ env:
   HF_HOME: ${{ github.workspace }}/_tmp/hf_cache
 
 jobs:
-  build-and-release:
-    name: Build SQLite PYQ Packs & Publish Release
+  plan:
+    name: Plan Pack Matrix
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    outputs:
+      packs: ${{ steps.set-matrix.outputs.packs }}
+    steps:
+      - name: Determine packs to build
+        id: set-matrix
+        env:
+          TARGET: ${{ github.event.inputs.target_pack || 'jee_and_neet' }}
+        run: |
+          case "$TARGET" in
+            jee_and_neet) PACKS='["jee_main","neet_ug"]' ;;
+            all)          PACKS='["cbse_10","cbse_12","jee_main","neet_ug"]' ;;
+            jee_main)     PACKS='["jee_main"]' ;;
+            neet_ug)      PACKS='["neet_ug"]' ;;
+            cbse_12)      PACKS='["cbse_12"]' ;;
+            cbse_10)      PACKS='["cbse_10"]' ;;
+            *)            echo "Invalid target_pack: $TARGET"; exit 1 ;;
+          esac
+          echo "packs=$PACKS" >> "$GITHUB_OUTPUT"
+          echo "Matrix packs: $PACKS"
+
+  build-packs:
+    name: Build ${{ matrix.pack }}
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        pack: ${{ fromJson(needs.plan.outputs.packs) }}
 
     steps:
       - name: Checkout repository
@@ -40,36 +80,156 @@ jobs:
           pip install torch==2.6.0 --index-url https://download.pytorch.org/whl/cpu
           pip install -r requirements.txt
 
-      - name: Build SQLite PYQ databases and manifest.json
+      - name: Build ${{ matrix.pack }} SQLite pack
         env:
-          RELEASE_VERSION: ${{ github.event.inputs.release_tag || 'v2.0.0' }}
-        run: python builder.py
+          RELEASE_VERSION: ${{ github.event.inputs.release_tag || 'v2.1.0' }}
+        run: python builder.py --pack "${{ matrix.pack }}"
 
-      - name: Verify generated release artifacts
+      - name: Verify pack artifacts
         run: |
-          ls -lh cbse_10.db.zip cbse_12.db.zip jee_main.db.zip neet_ug.db.zip manifest.json
-          cat manifest.json
+          ls -lh "${{ matrix.pack }}.db.zip" "${{ matrix.pack }}.meta.json"
+          cat "${{ matrix.pack }}.meta.json"
 
-      - name: Create or update GitHub Release
+      - name: Upload pack artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pack-${{ matrix.pack }}
+          path: |
+            ${{ matrix.pack }}.db.zip
+            ${{ matrix.pack }}.meta.json
+          if-no-files-found: error
+          retention-days: 3
+
+  publish-release:
+    name: Publish Unified Release & Manifest
+    needs: build-packs
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Download newly built pack artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: _artifacts
+          pattern: pack-*
+          merge-multiple: true
+
+      - name: Assemble all 4 packs & build unified manifest.json
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.event.inputs.release_tag || 'v2.0.0' }}
+          TAG: ${{ github.event.inputs.release_tag || 'v2.1.0' }}
+          BASE_TAG: "v2.0.0"
+          REPO: ${{ github.repository }}
         run: |
+          mkdir -p _release
+          cp -f _artifacts/*.db.zip _release/ 2>/dev/null || true
+          cp -f _artifacts/*.meta.json _release/ 2>/dev/null || true
+
+          # Fetch v2.0.0 manifest so any untouched packs carry forward cleanly (without overwriting v2.0.0!)
+          gh release download "$BASE_TAG" --repo "$REPO" --pattern "manifest.json" --dir _base --clobber
+
+          for PACK in cbse_10 cbse_12 jee_main neet_ug; do
+            if [ ! -f "_release/${PACK}.db.zip" ]; then
+              echo "Carrying forward untouched ${PACK}.db.zip from ${BASE_TAG}..."
+              gh release download "$BASE_TAG" --repo "$REPO" --pattern "${PACK}.db.zip" --dir _release --clobber
+            fi
+          done
+
+          python - <<'PY'
+          import datetime, hashlib, json, os, pathlib, sys
+
+          tag = os.environ["TAG"]
+          repo = os.environ["REPO"]
+          rel_dir = pathlib.Path("_release")
+          base_manifest = json.loads(pathlib.Path("_base/manifest.json").read_text(encoding="utf-8"))
+          base_by_id = {p["id"]: p for p in base_manifest.get("packs", [])}
+
+          def sha256_file(path: pathlib.Path) -> str:
+              h = hashlib.sha256()
+              with path.open("rb") as f:
+                  for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          packs = []
+          for pid in ("cbse_10", "cbse_12", "jee_main", "neet_ug"):
+              zpath = rel_dir / f"{pid}.db.zip"
+              mpath = rel_dir / f"{pid}.meta.json"
+              if not zpath.exists() or zpath.stat().st_size == 0:
+                  print(f"ERROR: missing or empty {zpath}", file=sys.stderr)
+                  sys.exit(1)
+
+              if mpath.exists():
+                  meta = json.loads(mpath.read_text(encoding="utf-8"))
+              elif pid in base_by_id:
+                  meta = dict(base_by_id[pid])
+              else:
+                  print(f"ERROR: missing metadata for {pid}", file=sys.stderr)
+                  sys.exit(1)
+
+              actual_sha = sha256_file(zpath)
+              meta["filename"] = f"{pid}.db.zip"
+              meta["download_url"] = f"https://github.com/{repo}/releases/download/{tag}/{pid}.db.zip"
+              meta["size_bytes"] = zpath.stat().st_size
+              meta["sha256"] = actual_sha
+              meta["schema_version"] = 2
+
+              if int(meta.get("question_count", 0)) <= 0:
+                  print(f"ERROR: {pid} has question_count <= 0", file=sys.stderr)
+                  sys.exit(1)
+
+              packs.append(meta)
+
+          manifest = {
+              "version": tag,
+              "last_updated": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "repository": f"https://github.com/{repo}",
+              "embedding_model": base_manifest.get("embedding_model", "BAAI/bge-small-en-v1.5"),
+              "similarity_threshold": base_manifest.get("similarity_threshold", 0.82),
+              "packs": packs,
+          }
+          out_path = rel_dir / "manifest.json"
+          out_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+          print("Verified unified manifest.json:")
+          print(out_path.read_text(encoding="utf-8"))
+          PY
+
+      - name: Verify final release assets
+        run: ls -lh _release/cbse_10.db.zip _release/cbse_12.db.zip _release/jee_main.db.zip _release/neet_ug.db.zip _release/manifest.json
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.inputs.release_tag || 'v2.1.0' }}
+        run: |
+          if [ "$TAG" = "v2.0.0" ]; then
+            echo "ERROR: Refusing to overwrite v2.0.0 — please use a new release tag (e.g. v2.1.0)."
+            exit 1
+          fi
+
           ASSETS=(
-            cbse_10.db.zip
-            cbse_12.db.zip
-            jee_main.db.zip
-            neet_ug.db.zip
-            manifest.json
+            _release/cbse_10.db.zip
+            _release/cbse_12.db.zip
+            _release/jee_main.db.zip
+            _release/neet_ug.db.zip
+            _release/manifest.json
           )
 
           if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "Release $TAG already exists — replacing assets with --clobber..."
+            echo "Release $TAG already exists — updating assets with --clobber..."
             gh release upload "$TAG" "${ASSETS[@]}" --clobber
           else
-            echo "Creating release $TAG and uploading assets..."
+            echo "Creating brand-new release $TAG..."
             gh release create "$TAG" "${ASSETS[@]}" \
               --title "Fokused PYQ Databases ($TAG)" \
-              --notes "v2.0.0 offline SQLite PYQ databases (CBSE Class 10, CBSE Class 12, JEE Main, NEET UG) with interactive MCQs, options (A/B/C/D), correct_option & explanation/answer_key, Kshitij-PES/NEET_Dataset (hf_hub_download), catchshubham/neet-dataset, joyboseroy/neet-skill-tags-2016-2024, Nalandadata/NalandaJEENEETBench (+ sample fallback), Reja1/jee-neet-benchmark with RapidOCR, CBSE 2015-2026 archives, and semantic concept clustering." \
+              --notes "v2.1.0 offline SQLite PYQ databases (schema_version: 2). Parallel matrix build expanding JEE Main (eQOURSE, Abc8264 COT Chem, PhysicsWallah 2025 Math, CK0607 2025, HostServer001, Nalanda, Reja1 + NTA Paper 1 English portal) and NEET UG (Reja1 2024-2026, catchshubham, Kshitij-PES, joyboseroy NCERT tags, Nalanda PCB + NTA English portal) with smart richest-record deduplication, WebP diagram auto-cropping, and BAAI/bge-small-en-v1.5 concept clustering." \
               --latest
           fi

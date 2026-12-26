@@ -26,6 +26,7 @@ Clustering:
 
 from __future__ import annotations
 
+import argparse
 import csv
 import hashlib
 import importlib.util
@@ -39,6 +40,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import threading
 import zipfile
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
@@ -61,7 +63,7 @@ from urllib3.util.retry import Retry
 
 REPO_OWNER = "omkargzp78-design"
 REPO_NAME = "fokused-pyq-db"
-VERSION = os.environ.get("RELEASE_VERSION", "v2.0.0").strip() or "v2.0.0"
+VERSION = os.environ.get("RELEASE_VERSION", "v2.1.0").strip() or "v2.1.0"
 RELEASE_BASE_URL = f"https://github.com/{REPO_OWNER}/{REPO_NAME}/releases/download/{VERSION}"
 
 SCHEMA_VERSION = 2
@@ -104,7 +106,7 @@ PACK_META: dict[str, dict[str, str]] = {
 USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 "
-    "FokusedPYQBuilder/1.5"
+    "FokusedPYQBuilder/2.1"
 )
 
 # Official CBSE Academic SQP & Marking Scheme archive pages (2015–2026)
@@ -318,6 +320,36 @@ CBSE_BOARD_MIN_YEAR = 2019              # Focus Board QP/MS on 2019–2026 sylla
 CBSE_MS_TIME_BUDGET_SEC = 20 * 60       # Hard 20-minute budget on CBSE Marking Schemes
 CBSE_QP_TIME_BUDGET_SEC = 25 * 60       # Hard 25-minute budget on CBSE Board Question Papers
 CBSE_DOWNLOAD_WORKERS = 6               # Concurrent PDF/ZIP downloads
+
+# v2.1.0 NTA PDF & Diagram Auto-Crop guardrails
+NTA_PORTAL_URL = "https://nta.gov.in/downloads/"
+NTA_REQUEST_TIMEOUT = (8, 15)           # Strict (connect, read) HTTP timeout
+NTA_STREAM_DEADLINE_SEC = 25.0          # Hard wall-clock cap per NTA PDF download
+NTA_PDF_MAX_BYTES = 25 * 1024 * 1024    # Skip corrupted/huge PDFs > 25 MB
+NTA_PDF_PARSE_TIMEOUT_SEC = 25.0        # Per-PDF MuPDF parse deadline
+NTA_TIME_BUDGET_SEC = 45 * 60           # Hard 45-minute total NTA stage budget per pack
+NTA_DOWNLOAD_WORKERS = 6                # Concurrent NTA PDF downloads
+NTA_MIN_YEAR = 2019
+NTA_MAX_YEAR = 2026
+NTA_CROP_DPI = 165                      # 150–180 DPI WebP diagram/math auto-crop
+
+# Explicit NEET data-quality blocklist (never ingest NEET-PG or synthetic datasets)
+FORBIDDEN_NEET_REPOS = {
+    "medmcqa",
+    "openlifescienceai/medmcqa",
+    "169pi/exambench",
+}
+
+_THREAD_LOCAL = threading.local()
+
+
+def get_thread_session(retries: int = 1, backoff: float = 0.4) -> requests.Session:
+    """Thread-local requests.Session so worker pools never share mutable socket state."""
+    sess = getattr(_THREAD_LOCAL, "session", None)
+    if sess is None:
+        sess = make_http_session(retries=retries, backoff=backoff)
+        _THREAD_LOCAL.session = sess
+    return sess
 
 
 def slugify(text: str, max_len: int = 32) -> str:
@@ -1048,28 +1080,369 @@ def _parse_mcq_from_prompt(text: str) -> tuple[str, dict[str, str]]:
     return parse_mcq_from_ocr(text)
 
 
+def _record_hf_image_as_webp(repo_id: str, rel_img_path: str, exam: str, tag: str) -> str:
+    """Download an image referenced inside a Hugging Face dataset repo and convert to compressed WebP."""
+    if not rel_img_path or not isinstance(rel_img_path, str):
+        return ""
+    try:
+        from huggingface_hub import hf_hub_download
+        local_img = hf_hub_download(repo_id=repo_id, repo_type="dataset", filename=rel_img_path.lstrip("/"))
+        qid = stable_id(tag, exam, repo_id, rel_img_path)
+        out_path = MEDIA_DIR / exam / f"{qid}.webp"
+        if out_path.exists():
+            return f"images/{qid}.webp"
+        with Image.open(local_img) as pil_img:
+            if save_image_as_webp(pil_img, out_path):
+                return f"images/{qid}.webp"
+    except Exception as exc:
+        log.debug("[HF-IMG] Could not fetch %s/%s: %s", repo_id, rel_img_path, exc)
+    return ""
+
+
+def load_hf_eqourse_jee_main() -> list[QuestionRecord]:
+    """
+    [HF-JEE] Ingest eQOURSE/jee-main-questions across all 3 configs
+    (physics, chemistry, mathematics) and train + test splits, including
+    worked solutions -> marking_steps and WebP diagram conversion.
+    """
+    repo_id = "eQOURSE/jee-main-questions"
+    try:
+        from datasets import load_dataset
+    except Exception as exc:
+        log.warning("[HF-JEE] datasets library unavailable for %s: %s", repo_id, exc)
+        return []
+
+    records: list[QuestionRecord] = []
+    img_ok = 0
+    ms_ok = 0
+    for cfg in ("physics", "chemistry", "mathematics"):
+        try:
+            log.info("[HF-JEE] Loading %s config='%s' ...", repo_id, cfg)
+            ds_dict = load_dataset(repo_id, cfg)
+        except Exception as exc:
+            log.warning("[HF-JEE] Failed loading %s (%s): %s", repo_id, cfg, exc)
+            continue
+
+        cfg_count = 0
+        for split_name in ("train", "test"):
+            if split_name not in ds_dict:
+                continue
+            for idx, row in enumerate(ds_dict[split_name]):
+                if not isinstance(row, dict):
+                    continue
+                qtext = normalize_latex(_safe_str(row.get("question") or row.get("question_text")))
+                if len(qtext) < 10:
+                    continue
+
+                opts = _extract_flat_options({str(k).lower(): v for k, v in row.items()})
+                if not opts:
+                    raw_opts = row.get("options")
+                    if isinstance(raw_opts, list) and raw_opts:
+                        opts = parse_options(raw_opts)
+
+                raw_ans = _safe_str(row.get("answer") or row.get("correct_answer")).strip()
+                qtype_raw = _safe_str(row.get("question_type")).lower()
+                is_numerical = "num" in qtype_raw or "int" in qtype_raw or not opts
+                correct_opt = "" if is_numerical else _normalize_option_letter(raw_ans)
+                qtype = "INTEGER" if is_numerical else "MCQ"
+
+                subject = normalize_subject(_safe_str(row.get("subject")) or cfg, "jee_main")
+                topic = _safe_str(row.get("topic"))
+                subtopic = _safe_str(row.get("subtopic"))
+                difficulty = _safe_str(row.get("difficulty"))
+                source_paper = _safe_str(row.get("source_paper"))
+                year = extract_year(source_paper or _safe_str(row.get("year")), fallback=0)
+                chapter = normalize_chapter(topic or subtopic or _infer_chapter_from_text(qtext, subject, "General"))
+
+                sol_text = normalize_latex(_safe_str(row.get("solution") or row.get("explanation")))
+                meta_tags = [t for t in (
+                    f"Subtopic: {subtopic}" if subtopic else "",
+                    f"Difficulty: {difficulty}" if difficulty else "",
+                    f"Source: {source_paper}" if source_paper else "",
+                ) if t]
+                if meta_tags:
+                    sol_text = f"{sol_text}\n({' | '.join(meta_tags)})".strip() if sol_text else f"({' | '.join(meta_tags)})"
+
+                qid = stable_id("hf_eqourse", cfg, split_name, source_paper, idx, qtext[:120])
+                marking_steps = parse_solution_steps(qid, sol_text, 4) if sol_text else []
+                if marking_steps:
+                    ms_ok += 1
+
+                image_rel = ""
+                q_imgs = row.get("question_images")
+                if isinstance(q_imgs, str) and q_imgs.strip():
+                    q_imgs = [q_imgs.strip()]
+                if isinstance(q_imgs, list) and q_imgs:
+                    first_img = q_imgs[0]
+                    if isinstance(first_img, Image.Image):
+                        out_p = MEDIA_DIR / "jee_main" / f"{qid}.webp"
+                        if save_image_as_webp(first_img, out_p):
+                            image_rel = f"images/{qid}.webp"
+                            img_ok += 1
+                    elif isinstance(first_img, str):
+                        cand = first_img if "/" in first_img else f"{cfg}/{first_img}"
+                        image_rel = _record_hf_image_as_webp(repo_id, cand, "jee_main", "eqourse_q")
+                        if image_rel:
+                            img_ok += 1
+
+                # Convert any referenced solution_images as well so ZIP packs them cleanly if needed
+                s_imgs = row.get("solution_images")
+                if isinstance(s_imgs, list) and s_imgs and not image_rel:
+                    first_s = s_imgs[0]
+                    if isinstance(first_s, str):
+                        cand_s = first_s if "/" in first_s else f"{cfg}/{first_s}"
+                        image_rel = _record_hf_image_as_webp(repo_id, cand_s, "jee_main", "eqourse_s")
+                        if image_rel:
+                            img_ok += 1
+
+                records.append(
+                    QuestionRecord(
+                        id=qid,
+                        exam="jee_main",
+                        subject=subject,
+                        chapter=chapter,
+                        question_text=qtext,
+                        image_url=image_rel,
+                        options_json=json.dumps(opts, ensure_ascii=False) if opts else "",
+                        correct_answer=correct_opt or raw_ans,
+                        correct_option=correct_opt,
+                        explanation=clean_whitespace(sol_text),
+                        answer_key=raw_ans or correct_opt,
+                        year=year,
+                        marks=4,
+                        qtype=qtype,
+                        marking_steps=marking_steps,
+                    )
+                )
+                cfg_count += 1
+        log.info("[HF-JEE] %s (%s) -> %d questions", repo_id, cfg, cfg_count)
+
+    log.info("[HF-JEE] Source [%s] total -> %d questions (%d with solutions/marking steps, %d WebP images)", repo_id, len(records), ms_ok, img_ok)
+    return records
+
+
+def load_hf_abc8264_jee_chem() -> list[QuestionRecord]:
+    """[HF-JEE] Ingest historical AIEEE & JEE Main Chemistry PYQs (back to 2003) with COT solutions."""
+    repo_id = "Abc8264/Jee-Chemistry-dataset-with-COT"
+    try:
+        from datasets import load_dataset
+    except Exception as exc:
+        log.warning("[HF-JEE] datasets library unavailable for %s: %s", repo_id, exc)
+        return []
+
+    log.info("[HF-JEE] Loading %s ...", repo_id)
+    try:
+        ds_dict = load_dataset(repo_id)
+    except Exception as exc:
+        log.warning("[HF-JEE] Failed loading %s: %s", repo_id, exc)
+        return []
+
+    records: list[QuestionRecord] = []
+    for split_name, ds in ds_dict.items():
+        for idx, row in enumerate(ds):
+            if not isinstance(row, dict):
+                continue
+            lm = {str(k).lower(): v for k, v in row.items()}
+            qtext = normalize_latex(_safe_str(lm.get("question") or lm.get("question_text") or lm.get("problem") or lm.get("prompt")))
+            if len(qtext) < 12:
+                continue
+            opts = _extract_flat_options(lm)
+            if not opts:
+                stem, extracted = _parse_mcq_from_prompt(qtext)
+                if extracted:
+                    qtext = stem
+                    opts = extracted
+            ans_str = _safe_str(lm.get("answer") or lm.get("correct_answer") or lm.get("correct_option")).strip()
+            correct_opt = _normalize_option_letter(ans_str)
+            cot = normalize_latex(_safe_str(lm.get("cot") or lm.get("solution") or lm.get("explanation") or lm.get("reasoning") or lm.get("chain_of_thought")))
+            year = extract_year(_safe_str(lm.get("year") or lm.get("paper") or lm.get("source") or lm.get("exam_year") or qtext), fallback=0)
+            chapter = normalize_chapter(_safe_str(lm.get("chapter") or lm.get("topic") or _infer_chapter_from_text(qtext, "Chemistry", "General")))
+            qid = stable_id("hf_abc_chem", split_name, year, idx, qtext[:120])
+            marking_steps = parse_solution_steps(qid, cot, 4) if cot else []
+
+            records.append(
+                QuestionRecord(
+                    id=qid,
+                    exam="jee_main",
+                    subject="Chemistry",
+                    chapter=chapter,
+                    question_text=qtext,
+                    image_url="",
+                    options_json=json.dumps(opts, ensure_ascii=False) if opts else "",
+                    correct_answer=correct_opt or ans_str,
+                    correct_option=correct_opt,
+                    explanation=clean_whitespace(cot),
+                    answer_key=ans_str or correct_opt,
+                    year=year,
+                    marks=4,
+                    qtype="MCQ" if opts else "INTEGER",
+                    marking_steps=marking_steps,
+                )
+            )
+
+    log.info("[HF-JEE] Source [%s] -> %d Chemistry PYQs", repo_id, len(records))
+    return records
+
+
+def load_hf_pw_jee_2025_math() -> list[QuestionRecord]:
+    """[HF-JEE] Ingest PhysicsWallahAI/JEE-Main-2025-Math (jan/apr configs) clean LaTeX PYQs."""
+    repo_id = "PhysicsWallahAI/JEE-Main-2025-Math"
+    try:
+        from datasets import get_dataset_config_names, load_dataset
+    except Exception as exc:
+        log.warning("[HF-JEE] datasets library unavailable for %s: %s", repo_id, exc)
+        return []
+
+    records: list[QuestionRecord] = []
+    try:
+        configs = get_dataset_config_names(repo_id) or ["default"]
+    except Exception:
+        configs = ["jan", "apr", "default"]
+
+    for cfg in configs:
+        try:
+            log.info("[HF-JEE] Loading %s config='%s' ...", repo_id, cfg)
+            ds_dict = load_dataset(repo_id) if cfg == "default" else load_dataset(repo_id, cfg)
+        except Exception as exc:
+            log.warning("[HF-JEE] Skipping %s (%s): %s", repo_id, cfg, exc)
+            continue
+        for split_name, ds in ds_dict.items():
+            for idx, row in enumerate(ds):
+                if not isinstance(row, dict):
+                    continue
+                lm = {str(k).lower(): v for k, v in row.items()}
+                qtext = normalize_latex(_safe_str(lm.get("question") or lm.get("problem") or lm.get("question_text")))
+                if len(qtext) < 10:
+                    continue
+                opts = _extract_flat_options(lm)
+                if not opts:
+                    stem, extracted = _parse_mcq_from_prompt(qtext)
+                    if extracted:
+                        qtext = stem
+                        opts = extracted
+                ans_str = _safe_str(lm.get("answer") or lm.get("correct_answer") or lm.get("final_answer")).strip()
+                correct_opt = _normalize_option_letter(ans_str) if opts else ""
+                sol = normalize_latex(_safe_str(lm.get("solution") or lm.get("explanation")))
+                chapter = normalize_chapter(_safe_str(lm.get("chapter") or lm.get("topic") or "General"))
+                qid = stable_id("hf_pw_math25", cfg, split_name, idx, qtext[:120])
+                records.append(
+                    QuestionRecord(
+                        id=qid,
+                        exam="jee_main",
+                        subject="Mathematics",
+                        chapter=chapter,
+                        question_text=qtext,
+                        image_url="",
+                        options_json=json.dumps(opts, ensure_ascii=False) if opts else "",
+                        correct_answer=correct_opt or ans_str,
+                        correct_option=correct_opt,
+                        explanation=clean_whitespace(sol),
+                        answer_key=ans_str or correct_opt,
+                        year=2025,
+                        marks=4,
+                        qtype="MCQ" if opts else "INTEGER",
+                        marking_steps=parse_solution_steps(qid, sol, 4) if sol else [],
+                    )
+                )
+
+    log.info("[HF-JEE] Source [%s] -> %d 2025 Math questions", repo_id, len(records))
+    return records
+
+
+def load_hf_ck0607_jee_2025() -> list[QuestionRecord]:
+    """[HF-JEE] Ingest CK0607/2025-Jee-Mains-Question clean LaTeX 2025 shift questions."""
+    repo_id = "CK0607/2025-Jee-Mains-Question"
+    try:
+        from datasets import get_dataset_config_names, load_dataset
+    except Exception as exc:
+        log.warning("[HF-JEE] datasets library unavailable for %s: %s", repo_id, exc)
+        return []
+
+    records: list[QuestionRecord] = []
+    try:
+        configs = get_dataset_config_names(repo_id) or ["default"]
+    except Exception:
+        configs = ["default"]
+
+    for cfg in configs:
+        try:
+            log.info("[HF-JEE] Loading %s config='%s' ...", repo_id, cfg)
+            ds_dict = load_dataset(repo_id) if cfg == "default" else load_dataset(repo_id, cfg)
+        except Exception as exc:
+            log.warning("[HF-JEE] Skipping %s (%s): %s", repo_id, cfg, exc)
+            continue
+        for split_name, ds in ds_dict.items():
+            for idx, row in enumerate(ds):
+                if not isinstance(row, dict):
+                    continue
+                lm = {str(k).lower(): v for k, v in row.items()}
+                qtext = normalize_latex(_safe_str(lm.get("question") or lm.get("problem") or lm.get("question_text") or lm.get("text")))
+                if len(qtext) < 10:
+                    continue
+                opts = _extract_flat_options(lm)
+                if not opts:
+                    stem, extracted = _parse_mcq_from_prompt(qtext)
+                    if extracted:
+                        qtext = stem
+                        opts = extracted
+                ans_str = _safe_str(lm.get("answer") or lm.get("correct_answer") or lm.get("correct_option")).strip()
+                correct_opt = _normalize_option_letter(ans_str) if opts else ""
+                subj_raw = _safe_str(lm.get("subject") or cfg)
+                subject = normalize_subject(subj_raw, "jee_main")
+                if subject == "General":
+                    subject = "Mathematics"
+                sol = normalize_latex(_safe_str(lm.get("solution") or lm.get("explanation")))
+                chapter = normalize_chapter(_safe_str(lm.get("chapter") or lm.get("topic") or _infer_chapter_from_text(qtext, subject, "General")))
+                qid = stable_id("hf_ck0607_25", cfg, split_name, idx, qtext[:120])
+                records.append(
+                    QuestionRecord(
+                        id=qid,
+                        exam="jee_main",
+                        subject=subject,
+                        chapter=chapter,
+                        question_text=qtext,
+                        image_url="",
+                        options_json=json.dumps(opts, ensure_ascii=False) if opts else "",
+                        correct_answer=correct_opt or ans_str,
+                        correct_option=correct_opt,
+                        explanation=clean_whitespace(sol),
+                        answer_key=ans_str or correct_opt,
+                        year=2025,
+                        marks=4,
+                        qtype="MCQ" if opts else "INTEGER",
+                        marking_steps=parse_solution_steps(qid, sol, 4) if sol else [],
+                    )
+                )
+
+    log.info("[HF-JEE] Source [%s] -> %d 2025 shift questions", repo_id, len(records))
+    return records
+
+
 def load_hf_neet_dataset() -> list[QuestionRecord]:
     """
-    Ingest all available NEET UG PYQs from Kshitij-PES/NEET_Dataset using
+    [HF-NEET] Ingest all available NEET UG PYQs from Kshitij-PES/NEET_Dataset using
     hf_hub_download(filename="dataset.json") + json.load(...) to avoid Arrow schema errors.
     """
+    repo_id = "Kshitij-PES/NEET_Dataset"
+    if repo_id.lower() in FORBIDDEN_NEET_REPOS:
+        return []
     try:
         from huggingface_hub import hf_hub_download
     except Exception as exc:
-        log.warning("huggingface_hub unavailable for Kshitij-PES/NEET_Dataset: %s", exc)
+        log.warning("[HF-NEET] huggingface_hub unavailable for %s: %s", repo_id, exc)
         return []
 
-    log.info("Downloading Kshitij-PES/NEET_Dataset/dataset.json via hf_hub_download ...")
+    log.info("[HF-NEET] Downloading %s/dataset.json via hf_hub_download ...", repo_id)
     try:
         local_path = hf_hub_download(
-            repo_id="Kshitij-PES/NEET_Dataset",
+            repo_id=repo_id,
             repo_type="dataset",
             filename="dataset.json",
         )
         with open(local_path, "r", encoding="utf-8", errors="ignore") as f:
             payload = json.load(f)
     except Exception as exc:
-        log.warning("Failed loading Kshitij-PES/NEET_Dataset: %s", exc)
+        log.warning("[HF-NEET] Failed loading %s: %s", repo_id, exc)
         return []
 
     rows = payload if isinstance(payload, list) else (
@@ -1126,23 +1499,26 @@ def load_hf_neet_dataset() -> list[QuestionRecord]:
             )
         )
 
-    log.info("Source [HuggingFace Kshitij-PES/NEET_Dataset (dataset.json)] -> %d NEET UG questions", len(records))
+    log.info("[HF-NEET] Source [Kshitij-PES/NEET_Dataset (dataset.json)] -> %d NEET UG questions", len(records))
     return records
 
 
 def load_hf_catchshubham_neet() -> list[QuestionRecord]:
-    """Ingest NEET MCQs & explanations from catchshubham/neet-dataset on Hugging Face."""
+    """[HF-NEET] Ingest NEET MCQs & explanations from catchshubham/neet-dataset on Hugging Face."""
+    repo_id = "catchshubham/neet-dataset"
+    if repo_id.lower() in FORBIDDEN_NEET_REPOS:
+        return []
     try:
         from datasets import load_dataset
     except Exception as exc:
-        log.warning("datasets library unavailable for catchshubham/neet-dataset: %s", exc)
+        log.warning("[HF-NEET] datasets library unavailable for %s: %s", repo_id, exc)
         return []
 
-    log.info("Loading Hugging Face dataset catchshubham/neet-dataset ...")
+    log.info("[HF-NEET] Loading Hugging Face dataset %s ...", repo_id)
     try:
-        ds_dict = load_dataset("catchshubham/neet-dataset")
+        ds_dict = load_dataset(repo_id)
     except Exception as exc:
-        log.warning("Failed loading catchshubham/neet-dataset: %s", exc)
+        log.warning("[HF-NEET] Failed loading %s: %s", repo_id, exc)
         return []
 
     records: list[QuestionRecord] = []
@@ -1219,19 +1595,19 @@ def load_hf_catchshubham_neet() -> list[QuestionRecord]:
                 )
             )
 
-    log.info("Source [HuggingFace catchshubham/neet-dataset] -> %d NEET UG questions", len(records))
+    log.info("[HF-NEET] Source [catchshubham/neet-dataset] -> %d NEET UG questions", len(records))
     return records
 
 
 def load_hf_joyboseroy_neet() -> list[QuestionRecord]:
-    """Ingest 2016–2024 tagged NEET PYQs from joyboseroy/neet-skill-tags-2016-2024."""
+    """[HF-NEET] Ingest 2016–2024 tagged NEET PYQs from joyboseroy/neet-skill-tags-2016-2024."""
     try:
         from datasets import load_dataset
     except Exception as exc:
-        log.warning("datasets library unavailable for joyboseroy/neet-skill-tags-2016-2024: %s", exc)
+        log.warning("[HF-NEET] datasets library unavailable for joyboseroy/neet-skill-tags-2016-2024: %s", exc)
         return []
 
-    log.info("Loading Hugging Face dataset joyboseroy/neet-skill-tags-2016-2024 ...")
+    log.info("[HF-NEET] Loading Hugging Face dataset joyboseroy/neet-skill-tags-2016-2024 ...")
     try:
         ds_dict = load_dataset("joyboseroy/neet-skill-tags-2016-2024")
     except Exception as exc:
@@ -1259,7 +1635,12 @@ def load_hf_joyboseroy_neet() -> list[QuestionRecord]:
             year = extract_year(_safe_str(row.get("year")), fallback=0)
             evidence = clean_whitespace(_safe_str(row.get("skill_evidence")))
             ncert_ref = clean_whitespace(_safe_str(row.get("ncert_reference")))
-            explanation = " | ".join(p for p in (evidence, f"NCERT: {ncert_ref}" if ncert_ref else "") if p)
+            difficulty = clean_whitespace(_safe_str(row.get("difficulty")))
+            explanation = " | ".join(p for p in (
+                evidence,
+                f"NCERT: {ncert_ref}" if ncert_ref else "",
+                f"Difficulty: {difficulty}" if difficulty else "",
+            ) if p)
             qid = stable_id("hf_joyboseroy", split_name, year, qtext)
 
             records.append(
@@ -1286,40 +1667,50 @@ def load_hf_joyboseroy_neet() -> list[QuestionRecord]:
     return records
 
 
-def load_hf_nalanda_bench() -> list[QuestionRecord]:
+def load_hf_nalanda_bench(target_exam: str | None = None) -> list[QuestionRecord]:
     """
     Ingest JEE/NEET benchmark MCQs from Nalandadata/NalandaJEENEETBench
     (gracefully falls back to Nalandadata/NalandaJEENEETBench-sample if main repo is gated).
+    For NEET UG, filters benchmark & train_sample splits strictly to Physics/Chemistry/Biology.
     """
     try:
         from datasets import load_dataset
     except Exception as exc:
-        log.warning("datasets library unavailable for NalandaJEENEETBench: %s", exc)
+        log.warning("[HF-NALANDA] datasets library unavailable: %s", exc)
         return []
 
     ds_dict = None
     used_repo = ""
     for repo in ("Nalandadata/NalandaJEENEETBench", "Nalandadata/NalandaJEENEETBench-sample"):
         try:
-            log.info("Trying Hugging Face dataset %s ...", repo)
+            log.info("[HF-NALANDA] Trying Hugging Face dataset %s ...", repo)
             ds_dict = load_dataset(repo)
             used_repo = repo
             break
         except Exception as exc:
-            log.info("Could not access %s (%s) — trying fallback if available", repo, exc)
+            log.info("[HF-NALANDA] Could not access %s (%s) — trying fallback if available", repo, exc)
     if ds_dict is None:
         return []
 
     records: list[QuestionRecord] = []
+    allowed_splits = {"benchmark", "train_sample"}
     for split_name, ds in ds_dict.items():
+        if target_exam == "neet_ug" and allowed_splits.intersection(ds_dict.keys()) and split_name not in allowed_splits:
+            continue
         for row in ds:
             if not isinstance(row, dict):
                 continue
             origin = _safe_str(row.get("exam_source") or row.get("exam") or row.get("subject")).lower()
-            if "neet" in origin or "bio" in origin:
+            raw_subj = _safe_str(row.get("subject"))
+            norm_subj = normalize_subject(raw_subj, "neet_ug" if ("neet" in origin or "bio" in origin) else "jee_main")
+            if "neet" in origin or "bio" in origin or "botany" in raw_subj.lower() or "zoology" in raw_subj.lower():
                 exam = "neet_ug"
             else:
                 exam = "jee_main"
+            if target_exam and exam != target_exam:
+                continue
+            if exam == "neet_ug" and norm_subj not in {"Physics", "Chemistry", "Biology"}:
+                continue
             qtext = normalize_latex(_safe_str(row.get("question") or row.get("text")))
             if len(qtext) < 12:
                 continue
@@ -1327,7 +1718,7 @@ def load_hf_nalanda_bench() -> list[QuestionRecord]:
             ans_str = _safe_str(row.get("answer") or row.get("solution_key") or row.get("correct_option")).strip()
             correct_opt = _normalize_option_letter(ans_str)
             explanation = clean_whitespace(_safe_str(row.get("solution") or row.get("explanation")))
-            subject = normalize_subject(_safe_str(row.get("subject")), exam)
+            subject = norm_subj
             chapter = normalize_chapter(_safe_str(row.get("chapter") or row.get("topic") or _infer_chapter_from_text(qtext, subject, "General")))
             year = extract_year(_safe_str(row.get("year") or row.get("exam_source")), fallback=0)
             qid = stable_id("hf_nalanda", exam, row.get("id") or row.get("question_id") or "", year, qtext)
@@ -1398,18 +1789,18 @@ def _infer_chapter_from_text(text: str, subject: str, fallback: str) -> str:
     return fallback
 
 
-def load_hf_jee_neet_benchmark() -> list[QuestionRecord]:
+def load_hf_jee_neet_benchmark(target_exam: str | None = None) -> list[QuestionRecord]:
     try:
         from datasets import load_dataset
     except Exception as exc:
-        log.warning("datasets library unavailable: %s", exc)
+        log.warning("[HF-REJA1] datasets library unavailable: %s", exc)
         return []
 
-    log.info("Loading Hugging Face dataset Reja1/jee-neet-benchmark (with RapidOCR text recovery) ...")
+    log.info("[HF-REJA1] Loading Reja1/jee-neet-benchmark (target=%s) ...", target_exam or "all")
     try:
         ds_dict = load_dataset("Reja1/jee-neet-benchmark")
     except Exception as exc:
-        log.warning("Failed loading Reja1/jee-neet-benchmark: %s", exc)
+        log.warning("[HF-REJA1] Failed loading Reja1/jee-neet-benchmark: %s", exc)
         return []
 
     records: list[QuestionRecord] = []
@@ -1421,9 +1812,13 @@ def load_hf_jee_neet_benchmark() -> list[QuestionRecord]:
             exam_name = str(row.get("exam_name") or "").upper()
             if "NEET" in exam_name:
                 exam = "neet_ug"
+            elif "JEE_MAIN" in exam_name or ("JEE" in exam_name and "ADVANCED" not in exam_name):
+                exam = "jee_main"
             elif "JEE" in exam_name:
                 exam = "jee_main"
             else:
+                continue
+            if target_exam and exam != target_exam:
                 continue
 
             raw_qid = str(row.get("question_id") or "")
@@ -1500,11 +1895,18 @@ def load_hf_jee_neet_benchmark() -> list[QuestionRecord]:
 # Source 4 & 5: Official CBSE & NTA PDF download + PyMuPDF extraction
 # ---------------------------------------------------------------------------
 
-def download_pdf(session: requests.Session, url: str, dest: Path, timeout: tuple[int, int] = CBSE_REQUEST_TIMEOUT) -> Path | None:
-    if dest.exists() and 1024 < dest.stat().st_size <= CBSE_PDF_MAX_BYTES:
+def download_pdf(
+    session: requests.Session,
+    url: str,
+    dest: Path,
+    timeout: tuple[int, int] = CBSE_REQUEST_TIMEOUT,
+    max_bytes: int = CBSE_PDF_MAX_BYTES,
+    stream_deadline_sec: float = CBSE_STREAM_DEADLINE_SEC,
+) -> Path | None:
+    if dest.exists() and 1024 < dest.stat().st_size <= max_bytes:
         return dest
     dest.parent.mkdir(parents=True, exist_ok=True)
-    deadline = time.monotonic() + CBSE_STREAM_DEADLINE_SEC
+    deadline = time.monotonic() + stream_deadline_sec
     try:
         with session.get(url, timeout=timeout, stream=True) as resp:
             if resp.status_code != 200:
@@ -1514,20 +1916,20 @@ def download_pdf(session: requests.Session, url: str, dest: Path, timeout: tuple
             if "pdf" not in ctype and not url.lower().endswith(".pdf"):
                 return None
             clen = resp.headers.get("Content-Length")
-            if clen and clen.isdigit() and int(clen) > CBSE_PDF_MAX_BYTES:
-                log.info("Skipping huge PDF (>15 MB): %s", url)
+            if clen and clen.isdigit() and int(clen) > max_bytes:
+                log.info("Skipping huge PDF (>%d MB): %s", max_bytes // (1024 * 1024), url)
                 return None
             total_written = 0
             with dest.open("wb") as f:
                 for chunk in resp.iter_content(chunk_size=65536):
                     if time.monotonic() > deadline:
-                        log.info("Timeout guard skipped slow PDF (>15s): %s", url)
-                        raise TimeoutError("PDF download exceeded 15s wall-clock cap")
+                        log.info("Timeout guard skipped slow PDF (>%.0fs): %s", stream_deadline_sec, url)
+                        raise TimeoutError("PDF download exceeded wall-clock cap")
                     if chunk:
                         total_written += len(chunk)
-                        if total_written > CBSE_PDF_MAX_BYTES:
-                            log.info("Skipping oversized streaming PDF (>15 MB): %s", url)
-                            raise ValueError("PDF exceeded 15 MB cap")
+                        if total_written > max_bytes:
+                            log.info("Skipping oversized streaming PDF (>%d MB): %s", max_bytes // (1024 * 1024), url)
+                            raise ValueError("PDF exceeded byte cap")
                         f.write(chunk)
         if dest.stat().st_size < 2048:
             dest.unlink(missing_ok=True)
@@ -2064,58 +2466,337 @@ def scrape_cbse_pdfs(session: requests.Session) -> list[QuestionRecord]:
     return all_records
 
 
-def scrape_nta_pdfs(session: requests.Session) -> list[QuestionRecord]:
-    """Best-effort downloader for all publicly linked official NTA exam PDFs (no cap)."""
-    targets = [
-        ("jee_main", "Physics & Chemistry & Mathematics", "https://jeemain.nta.nic.in/"),
-        ("neet_ug", "Physics & Chemistry & Biology", "https://neet.nta.nic.in/"),
-        ("jee_main", "General", "https://nta.ac.in/Downloads"),
-    ]
+def _extract_nta_answer_key_map(pdf_path: Path) -> dict[str, str]:
+    """
+    Parse official NTA Final Answer Key PDFs mapping NTA Question ID ->
+    Correct Option ID (or Section B numerical value).
+    """
+    key_map: dict[str, str] = {}
+    if not pdf_path.exists() or pdf_path.stat().st_size > NTA_PDF_MAX_BYTES:
+        return key_map
+    deadline = time.monotonic() + NTA_PDF_PARSE_TIMEOUT_SEC
+    try:
+        doc = fitz.open(pdf_path)
+    except Exception:
+        return key_map
+    try:
+        pair_re = re.compile(r"\b(\d{9,12})\s+([\d\.\-]{1,12}|DROP|CANCELLED|BONUS)\b", flags=re.I)
+        for page in doc:
+            if time.monotonic() > deadline:
+                break
+            txt = page.get_text("text") or ""
+            for m in pair_re.finditer(txt):
+                qid, ans = m.group(1), m.group(2).strip()
+                if qid not in key_map and ans:
+                    key_map[qid] = ans
+    except Exception:
+        pass
+    finally:
+        try:
+            doc.close()
+        except Exception:
+            pass
+    return key_map
+
+
+def _crop_nta_question_webp(
+    page: fitz.Page,
+    clip_rect: fitz.Rect,
+    exam: str,
+    stem_id: str,
+) -> str:
+    """
+    Auto-crop a question bounding box containing embedded graphics, vector drawings,
+    or dense math/chemistry notation to a crisp 165 DPI WebP for Fokused's Zoomable Lightbox.
+    """
+    try:
+        rect = clip_rect & page.rect
+        if rect.is_empty or rect.width < 60 or rect.height < 30:
+            return ""
+        pix = page.get_pixmap(clip=rect, dpi=NTA_CROP_DPI, colorspace=fitz.csRGB, alpha=False)
+        with Image.open(io.BytesIO(pix.tobytes("png"))) as img:
+            out_path = MEDIA_DIR / exam / f"{stem_id}.webp"
+            if save_image_as_webp(img, out_path):
+                return f"images/{stem_id}.webp"
+    except Exception:
+        pass
+    return ""
+
+
+def _parse_shift_key(text: str, year_fallback: int = 0) -> tuple[int, str, str, str]:
+    """Normalize NTA PDF title/URL into (year, session, date, shift) for QP <-> Answer Key pairing."""
+    low = clean_whitespace(text).lower()
+    yr = extract_year(low, year_fallback)
+    sess = "s2" if ("session 2" in low or "session-2" in low or "apr" in low or "phase 2" in low) else ("s1" if ("session 1" in low or "session-1" in low or "jan" in low or "feb" in low or "phase 1" in low) else "")
+    m_date = re.search(r"(\d{1,2})\s*(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*|\b(\d{1,2}[.\-/]\d{1,2}[.\-/]\d{2,4})\b", low)
+    dt = m_date.group(0).replace(" ", "") if m_date else ""
+    shift = "shift2" if ("shift 2" in low or "shift-2" in low or "evening" in low or "s2" in low or "afternoon" in low) else ("shift1" if ("shift 1" in low or "shift-1" in low or "morning" in low or "s1" in low) else "")
+    return (yr, sess, dt, shift)
+
+
+def _extract_nta_pdf_with_crops(
+    pdf_path: Path,
+    exam: str,
+    year: int,
+    answer_key_map: dict[str, str],
+) -> list[QuestionRecord]:
+    """
+    Extract NTA Question Paper PDFs (JEE Main Paper 1 & NEET UG English):
+    - Parses Question ID, Option 1-4 ID, and Section B numerical answers
+    - Matches answers against the shift's Final Answer Key PDF
+    - Auto-crops diagram / vector / dense-math bounding boxes to 165 DPI WebP
+    """
     records: list[QuestionRecord] = []
-    counts: Counter[str] = Counter()
+    if not pdf_path.exists() or pdf_path.stat().st_size > NTA_PDF_MAX_BYTES:
+        return records
+    try:
+        doc = fitz.open(pdf_path)
+    except Exception as exc:
+        log.debug("[NTA] PyMuPDF failed opening %s: %s", pdf_path.name, exc)
+        return records
+
+    deadline = time.monotonic() + NTA_PDF_PARSE_TIMEOUT_SEC
+    heavy_math_re = re.compile(r"[∫∑∏√∞≈≠≤≥±∂∇αβγδεθλμπρστωΩ→⇒⇔]|\\frac|\\int|\\sum")
+    q_id_re = re.compile(r"Question\s*ID\s*[:\-]?\s*(\d{8,12})", flags=re.I)
+    opt_id_re = re.compile(r"Option\s*([1-4])\s*ID\s*[:\-]?\s*(\d{8,12})", flags=re.I)
+
+    try:
+        for page_idx, page in enumerate(doc):
+            if time.monotonic() > deadline:
+                log.info("[NTA] Parse timeout (%ss) on %s — keeping %d questions", NTA_PDF_PARSE_TIMEOUT_SEC, pdf_path.name, len(records))
+                break
+            page_text = page.get_text("text") or ""
+            if len(page_text.strip()) < 20 and page.get_images(full=False):
+                try:
+                    pix = page.get_pixmap(dpi=150, colorspace=fitz.csRGB)
+                    with Image.open(io.BytesIO(pix.tobytes("png"))) as scan_img:
+                        ocr_txt = run_ocr_on_image(scan_img)
+                        if len(ocr_txt) > len(page_text):
+                            page_text = ocr_txt
+                except Exception:
+                    pass
+
+            has_drawings = len(page.get_drawings()) >= 3
+            has_images = bool(page.get_images(full=False))
+            blocks = [b for b in page.get_text("blocks") if len(b) >= 5 and isinstance(b[4], str) and b[4].strip()]
+            # Split NTA official response/question sheet blocks by Question ID markers when available
+            qid_matches = list(q_id_re.finditer(page_text))
+            if qid_matches:
+                for m_idx, qm in enumerate(qid_matches):
+                    nta_qid = qm.group(1)
+                    start = qm.start()
+                    end = qid_matches[m_idx + 1].start() if m_idx + 1 < len(qid_matches) else len(page_text)
+                    chunk = page_text[start:end]
+                    opt_id_map: dict[str, str] = {}
+                    for om in opt_id_re.finditer(chunk):
+                        num = om.group(1)
+                        letter = {"1": "A", "2": "B", "3": "C", "4": "D"}.get(num, num)
+                        opt_id_map[letter] = om.group(2)
+
+                    stem_text = normalize_latex(chunk)
+                    if len(stem_text) < 16:
+                        continue
+                    stem, opts = parse_mcq_from_ocr(stem_text)
+                    ans_val = answer_key_map.get(nta_qid, "")
+                    correct_opt = ""
+                    if ans_val:
+                        for let, oid in opt_id_map.items():
+                            if oid == ans_val:
+                                correct_opt = let
+                                break
+                        if not correct_opt:
+                            correct_opt = _normalize_option_letter(ans_val) if opts else ""
+
+                    # Locate bounding rect around this Question ID for diagram/heavy-math auto-crop
+                    img_rel = ""
+                    if has_images or has_drawings or len(heavy_math_re.findall(stem_text)) >= 3:
+                        hits = page.search_for(nta_qid)
+                        if hits:
+                            y0 = max(20.0, hits[0].y0 - 20.0)
+                            next_y = page.rect.height - 20.0
+                            if m_idx + 1 < len(qid_matches):
+                                nh = page.search_for(qid_matches[m_idx + 1].group(1))
+                                if nh and nh[0].y0 > y0 + 40:
+                                    next_y = min(next_y, nh[0].y0 - 6.0)
+                            clip = fitz.Rect(20.0, y0, page.rect.width - 20.0, next_y)
+                            cid = stable_id(f"nta_crop_{exam}", pdf_path.stem, page_idx, nta_qid)
+                            img_rel = _crop_nta_question_webp(page, clip, exam, cid)
+
+                    subj = normalize_subject(
+                        "Biology" if (exam == "neet_ug" and any(k in stem_text.lower() for k in ("dna", "rna", "cell", "plant", "hormone", "enzyme", "gene", "ecology", "species", "mitosis")))
+                        else ("Chemistry" if any(k in stem_text.lower() for k in ("molar", "reaction", "bond", "orbital", "acid", "alkane", "benzene", "enthalpy", "ph "))
+                        else ("Mathematics" if (exam == "jee_main" and any(k in stem_text.lower() for k in ("matrix", "integral", "derivative", "circle", "parabola", "probability", "vector")))
+                        else "Physics")),
+                        exam,
+                    )
+                    chapter = _infer_chapter_from_text(stem_text, subj, "General")
+                    qid = stable_id(f"nta_{exam}", pdf_path.stem, year, nta_qid)
+                    qtype = "MCQ" if (opts or opt_id_map) else "INTEGER"
+                    records.append(
+                        QuestionRecord(
+                            id=qid,
+                            exam=exam,
+                            subject=subj,
+                            chapter=chapter,
+                            question_text=stem if opts else stem_text,
+                            image_url=img_rel,
+                            options_json=json.dumps(opts, ensure_ascii=False) if opts else "",
+                            correct_answer=correct_opt or ans_val,
+                            correct_option=correct_opt,
+                            answer_key=ans_val or correct_opt,
+                            year=year,
+                            marks=4,
+                            qtype=qtype,
+                        )
+                    )
+            else:
+                # Fallback block-based extraction for non-ID official booklets
+                qs, _ = extract_pdf_questions_and_media(
+                    pdf_path, exam=exam, subject="Physics", year=year, is_marking_scheme=False, paper_kind="NTA"
+                )
+                records.extend(qs)
+                break
+    except Exception as exc:
+        log.debug("[NTA] Parse error on %s: %s", pdf_path.name, exc)
+    finally:
+        try:
+            doc.close()
+        except Exception:
+            pass
+    return records
+
+
+def scrape_nta_downloads_portal(target_exams: set[str]) -> list[QuestionRecord]:
+    """
+    Updated official NTA downloads portal fetcher (https://nta.gov.in/downloads/).
+    Filters strictly to:
+      - JEE Main: Paper 1 (B.E./B.Tech ONLY — skips B.Arch/B.Planning), English ONLY, 2019–2026
+      - NEET UG: English ONLY, through 2026
+    Pairs Question Paper PDFs with Final Answer Key PDFs by (year, session, date, shift),
+    uses ThreadPoolExecutor(max_workers=6) with thread-local sessions, (8,15) timeouts,
+    25 MB PDF cap, 25s parse deadline, and a hard 45-minute total time budget per pack.
+    """
+    records: list[QuestionRecord] = []
+    portal_urls = [
+        NTA_PORTAL_URL,
+        "https://nta.gov.in/downloads",
+        "https://jeemain.nta.nic.in/",
+        "https://neet.nta.nic.in/",
+    ]
+    sess = get_thread_session(retries=2, backoff=0.6)
+    qp_links: dict[str, list[tuple[str, str, int]]] = {"jee_main": [], "neet_ug": []}
+    ak_links: dict[str, list[tuple[str, str, int]]] = {"jee_main": [], "neet_ug": []}
     seen_urls: set[str] = set()
 
-    for exam, default_subject, url in targets:
+    for purl in portal_urls:
         try:
-            resp = session.get(url, timeout=25)
+            resp = sess.get(purl, timeout=NTA_REQUEST_TIMEOUT)
             if resp.status_code != 200:
-                log.info("NTA portal %s returned HTTP %d (skipping)", url, resp.status_code)
+                log.info("[NTA] %s returned HTTP %d", purl, resp.status_code)
                 continue
         except Exception as exc:
-            log.info("NTA portal %s unreachable from runner (%s) — continuing with other sources", url, exc)
+            log.info("[NTA] %s unreachable (%s) — continuing", purl, exc)
             continue
 
         soup = BeautifulSoup(resp.text, "lxml")
         for a_tag in soup.find_all("a", href=True):
-            href = urljoin(url, a_tag["href"].strip())
-            if href in seen_urls:
+            href = urljoin(purl, a_tag["href"].strip())
+            if href in seen_urls or not href.lower().endswith(".pdf"):
                 continue
-            label = a_tag.get_text(" ", strip=True).lower()
-            if not href.lower().endswith(".pdf"):
+            row_ctx = a_tag.find_parent("tr").get_text(" ", strip=True) if a_tag.find_parent("tr") else ""
+            ctx = clean_whitespace(f"{row_ctx} {a_tag.get_text(' ', strip=True)} {href}")
+            low = ctx.lower()
+
+            # Language guardrail: English ONLY
+            if any(lang in low for lang in ("hindi", "gujarati", "bengali", "tamil", "telugu", "marathi", "odia", "kannada", "malayalam", "punjabi", "urdu", "assamese")):
                 continue
-            if not any(kw in label or kw in href.lower() for kw in ("question paper", "paper", "booklet", "pyq")):
+            # Skip non-paper documents
+            if any(skip in low for skip in ("admit", "bulletin", "syllabus", "schedule", "result", "press", "notice", "brochure")):
                 continue
-            if any(skip in label for skip in ("admit", "notice", "bulletin", "syllabus", "schedule", "result", "press")):
+
+            exam = ""
+            if "jee" in low and ("main" in low or "paper 1" in low or "b.e" in low or "b.tech" in low or "jeemain" in low):
+                # Paper 1 B.E./B.Tech ONLY — skip B.Arch / B.Planning / Paper 2
+                if any(p2 in low for p2 in ("b.arch", "b.plan", "paper 2", "paper-2", "paper ii", "architecture", "planning")):
+                    continue
+                exam = "jee_main"
+            elif "neet" in low:
+                exam = "neet_ug"
+            if not exam or exam not in target_exams:
+                continue
+
+            yr = extract_year(low, 0)
+            if yr and not (NTA_MIN_YEAR <= yr <= NTA_MAX_YEAR):
                 continue
 
             seen_urls.add(href)
-            year = extract_year(f"{label} {href}", 0)
-            fname = Path(urlparse(href).path).name or f"{exam}_{counts[exam]}.pdf"
-            pdf_path = download_pdf(session, href, PDF_DIR / f"nta_{exam}" / fname)
-            if not pdf_path:
-                continue
-            counts[exam] += 1
-            qs, _ = extract_pdf_questions_and_media(
-                pdf_path,
-                exam=exam,
-                subject=default_subject.split("&")[0].strip(),
-                year=year,
-                is_marking_scheme=False,
-                paper_kind="NTA",
-            )
-            records.extend(qs)
+            if "answer key" in low or "final key" in low or "answerkey" in low or "anskey" in low:
+                ak_links[exam].append((href, ctx, yr))
+            elif "question" in low or "paper" in low or "booklet" in low or "pyq" in low:
+                qp_links[exam].append((href, ctx, yr))
 
-    log.info("Source [Official NTA PDFs] -> %d questions (JEE=%d, NEET=%d)", len(records), counts["jee_main"], counts["neet_ug"])
+    for exam in ("jee_main", "neet_ug"):
+        if exam not in target_exams:
+            continue
+        stage_start = time.monotonic()
+        stage_deadline = stage_start + NTA_TIME_BUDGET_SEC
+        log.info("[NTA:%s] Discovered %d QP PDFs & %d Answer Key PDFs (budget 45m)", exam, len(qp_links[exam]), len(ak_links[exam]))
+        if not qp_links[exam]:
+            continue
+
+        def _dl_nta(item: tuple[str, str, int], tag: str) -> tuple[tuple[str, str, int], Path | None]:
+            url_i, _, yr_i = item
+            ls = get_thread_session(retries=1, backoff=0.3)
+            fname = Path(urlparse(url_i).path).name or f"{tag}_{stable_id(url_i)}.pdf"
+            p = download_pdf(
+                ls, url_i, PDF_DIR / f"nta_{exam}_{tag}" / f"{yr_i}_{fname}",
+                timeout=NTA_REQUEST_TIMEOUT,
+                max_bytes=NTA_PDF_MAX_BYTES,
+                stream_deadline_sec=NTA_STREAM_DEADLINE_SEC,
+            )
+            return item, p
+
+        # Download & parse Answer Keys first to build shift lookup map
+        ak_by_shift: dict[tuple[int, str, str, str], dict[str, str]] = {}
+        with ThreadPoolExecutor(max_workers=NTA_DOWNLOAD_WORKERS) as pool:
+            futs = [pool.submit(_dl_nta, it, "ak") for it in ak_links[exam]]
+            for fut in as_completed(futs):
+                if time.monotonic() >= stage_deadline:
+                    log.warning("[NTA:%s] 45-minute budget reached during Answer Keys — exiting cleanly", exam)
+                    break
+                try:
+                    (_, ctx, yr), p = fut.result()
+                except Exception:
+                    continue
+                if p:
+                    skey = _parse_shift_key(ctx, yr)
+                    ak_map = _extract_nta_answer_key_map(p)
+                    if ak_map:
+                        ak_by_shift[skey] = ak_map
+
+        # Download & parse Question Papers paired with matched shift Answer Keys
+        done_cnt = 0
+        with ThreadPoolExecutor(max_workers=NTA_DOWNLOAD_WORKERS) as pool:
+            futs = [pool.submit(_dl_nta, it, "qp") for it in qp_links[exam]]
+            for fut in as_completed(futs):
+                if time.monotonic() >= stage_deadline:
+                    log.warning("[NTA:%s] 45-minute budget reached after %d QPs — keeping extracted questions!", exam, done_cnt)
+                    break
+                try:
+                    (_, ctx, yr), p = fut.result()
+                except Exception:
+                    continue
+                if not p:
+                    continue
+                skey = _parse_shift_key(ctx, yr)
+                ak_map = ak_by_shift.get(skey, {})
+                extracted = _extract_nta_pdf_with_crops(p, exam, yr, ak_map)
+                records.extend(extracted)
+                done_cnt += 1
+                if done_cnt % 10 == 0:
+                    log.info("[NTA:%s] Processed %d QPs (%d questions) in %.1fm / 45.0m", exam, done_cnt, len(records), (time.monotonic() - stage_start) / 60.0)
+
+    log.info("[NTA] Total extracted from official portal -> %d questions", len(records))
     return records
 
 
@@ -2123,11 +2804,25 @@ def scrape_nta_pdfs(session: requests.Session) -> list[QuestionRecord]:
 # Deduplication & Semantic Clustering
 # ---------------------------------------------------------------------------
 
+def _record_richness_score(rec: QuestionRecord) -> int:
+    """Rank duplicate candidates so Smart Deduplication keeps the richest record."""
+    return (
+        min(len(rec.marking_steps), 6) * 4
+        + (3 if rec.explanation else 0)
+        + (4 if (rec.correct_option or rec.correct_answer) else 0)
+        + (3 if rec.options_json else 0)
+        + (3 if rec.image_url else 0)
+        + (2 if rec.chapter and rec.chapter != "General" else 0)
+        + (1 if "$" in rec.question_text else 0)
+        + (1 if rec.year > 0 else 0)
+    )
+
+
 def deduplicate_questions(records: list[QuestionRecord]) -> list[QuestionRecord]:
     """
-    Deduplicate by (exam, year, SHA-256 of full normalized text, image_url) while
-    preserving repeats across DIFFERENT years for accurate repeat-frequency analytics.
-    When duplicates collide, keep the richer record (options/answer/marking steps).
+    Smart deduplication (keep richest record + merge missing metadata across duplicates).
+    Prioritizes worked solutions/marking schemes, verified answer keys, NCERT/chapter tags,
+    and clean LaTeX/WebP diagrams while preserving repeats across different known years.
     """
     best_by_sig: dict[str, QuestionRecord] = {}
     for rec in records:
@@ -2135,15 +2830,42 @@ def deduplicate_questions(records: list[QuestionRecord]) -> list[QuestionRecord]
         if len(norm_text) < 10 and not rec.image_url:
             continue
         text_hash = hashlib.sha256(norm_text.encode("utf-8")).hexdigest()
-        sig = f"{rec.exam}|{rec.year}|{text_hash}|{rec.image_url}"
+        sig = f"{rec.exam}|{rec.year if rec.year > 0 else 'any'}|{text_hash}"
         prev = best_by_sig.get(sig)
         if prev is None:
             best_by_sig[sig] = rec
-        else:
-            prev_score = int(bool(prev.options_json)) + int(bool(prev.correct_answer)) + len(prev.marking_steps) + int(prev.chapter != "General")
-            cur_score = int(bool(rec.options_json)) + int(bool(rec.correct_answer)) + len(rec.marking_steps) + int(rec.chapter != "General")
-            if cur_score > prev_score:
-                best_by_sig[sig] = rec
+            continue
+        winner, donor = (rec, prev) if _record_richness_score(rec) > _record_richness_score(prev) else (prev, rec)
+        # Merge missing high-value fields from the duplicate donor into the winning record
+        if not winner.options_json and donor.options_json:
+            winner.options_json = donor.options_json
+        if not winner.correct_option and donor.correct_option:
+            winner.correct_option = donor.correct_option
+        if not winner.correct_answer and donor.correct_answer:
+            winner.correct_answer = donor.correct_answer
+        if not winner.answer_key and donor.answer_key:
+            winner.answer_key = donor.answer_key
+        if not winner.explanation and donor.explanation:
+            winner.explanation = donor.explanation
+        elif donor.explanation and "NCERT:" in donor.explanation and "NCERT:" not in winner.explanation:
+            winner.explanation = f"{winner.explanation}\n{donor.explanation}".strip()
+        if not winner.marking_steps and donor.marking_steps:
+            winner.marking_steps = [
+                MarkingStep(
+                    question_id=winner.id,
+                    step_number=s.step_number,
+                    step_text=s.step_text,
+                    marks_allocated=s.marks_allocated,
+                )
+                for s in donor.marking_steps
+            ]
+        if not winner.image_url and donor.image_url:
+            winner.image_url = donor.image_url
+        if (not winner.chapter or winner.chapter == "General") and donor.chapter and donor.chapter != "General":
+            winner.chapter = donor.chapter
+        if winner.year == 0 and donor.year > 0:
+            winner.year = donor.year
+        best_by_sig[sig] = winner
     return list(best_by_sig.values())
 
 
@@ -2470,32 +3192,69 @@ def write_manifest(packs: list[dict[str, Any]]) -> Path:
 # Entrypoint
 # ---------------------------------------------------------------------------
 
+def write_pack_meta(meta: dict[str, Any]) -> Path:
+    meta_path = ROOT_DIR / f"{meta['id']}.meta.json"
+    meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    log.info("Generated %s", meta_path)
+    return meta_path
+
+
 def main() -> int:
-    log.info("=== Fokused PYQ Builder (%s) ===", VERSION)
+    parser = argparse.ArgumentParser(description="Fokused Offline SQLite PYQ Builder (schema v2)")
+    parser.add_argument(
+        "--pack",
+        choices=["all", "cbse_10", "cbse_12", "jee_main", "neet_ug"],
+        default="all",
+        help="Build a single exam pack (with <pack>.meta.json) or all packs.",
+    )
+    args = parser.parse_args()
+    selected_packs = list(PACK_META.keys()) if args.pack == "all" else [args.pack]
+    selected_set = set(selected_packs)
+
+    log.info("=== Fokused PYQ Builder (%s) | packs=%s ===", VERSION, ",".join(selected_packs))
     for d in (WORK_DIR, REPOS_DIR, PDF_DIR, MEDIA_DIR, BUILD_DIR):
         d.mkdir(parents=True, exist_ok=True)
 
     session = make_http_session()
     collected: list[QuestionRecord] = []
 
-    # 1. Open structured datasets (no caps)
-    collected.extend(load_hostserver_jee_main())
-    collected.extend(load_samkarya_questions())
-    collected.extend(load_hf_neet_dataset())
-    collected.extend(load_hf_catchshubham_neet())
-    collected.extend(load_hf_joyboseroy_neet())
-    collected.extend(load_hf_nalanda_bench())
-    collected.extend(load_hf_jee_neet_benchmark())
+    # --- JEE Main pipeline (target: 10,000+ PYQs) ---
+    if "jee_main" in selected_set:
+        collected.extend(load_hf_eqourse_jee_main())
+        collected.extend(load_hf_abc8264_jee_chem())
+        collected.extend(load_hf_pw_jee_2025_math())
+        collected.extend(load_hf_ck0607_jee_2025())
+        collected.extend(load_hostserver_jee_main())
+        collected.extend(load_hf_nalanda_bench(target_exam="jee_main"))
+        collected.extend(load_hf_jee_neet_benchmark(target_exam="jee_main"))
 
-    # 2. Official PDF downloads & PyMuPDF extraction
-    collected.extend(scrape_cbse_pdfs(session))
-    collected.extend(scrape_nta_pdfs(session))
+    # --- NEET UG pipeline (target: 6,000+ authentic PYQs; MedMCQA/synthetic excluded) ---
+    if "neet_ug" in selected_set:
+        collected.extend(load_hf_jee_neet_benchmark(target_exam="neet_ug"))
+        collected.extend(load_hf_catchshubham_neet())
+        collected.extend(load_hf_neet_dataset())
+        collected.extend(load_hf_joyboseroy_neet())
+        collected.extend(load_hf_nalanda_bench(target_exam="neet_ug"))
 
-    # 3. Deduplicate & partition by exam pack
-    unique = deduplicate_questions(collected)
-    log.info("Total collected: %d | After deduplication: %d", len(collected), len(unique))
+    # Shared Samkarya GitHub source (filtered to selected packs)
+    sam_all = load_samkarya_questions()
+    collected.extend([r for r in sam_all if r.exam in selected_set])
 
-    records_by_exam: dict[str, list[QuestionRecord]] = {exam: [] for exam in PACK_META}
+    # Official CBSE PDFs (only when building cbse_10 or cbse_12)
+    if selected_set.intersection({"cbse_10", "cbse_12"}):
+        cbse_all = scrape_cbse_pdfs(session)
+        collected.extend([r for r in cbse_all if r.exam in selected_set])
+
+    # Updated official NTA downloads portal (only when building jee_main or neet_ug)
+    nta_targets = selected_set.intersection({"jee_main", "neet_ug"})
+    if nta_targets:
+        collected.extend(scrape_nta_downloads_portal(nta_targets))
+
+    # Deduplicate (keep richest record) & partition strictly to selected packs
+    unique = deduplicate_questions([r for r in collected if r.exam in selected_set])
+    log.info("Total collected: %d | After smart deduplication: %d", len(collected), len(unique))
+
+    records_by_exam: dict[str, list[QuestionRecord]] = {exam: [] for exam in selected_packs}
     for rec in unique:
         if rec.exam in records_by_exam:
             records_by_exam[rec.exam].append(rec)
@@ -2504,19 +3263,22 @@ def main() -> int:
         if not items:
             log.warning("Exam pack '%s' has 0 questions — emitting empty schema-compliant database.", exam)
 
-    # 4. Semantic clustering & repetition analytics
+    # Semantic clustering & repetition analytics (per selected pack)
     analytics_by_exam = cluster_and_analyze(records_by_exam)
 
-    # 5. Build 4 compressed SQLite databases + manifest.json
+    # Build compressed SQLite database(s) + <pack>.meta.json
     packs_meta: list[dict[str, Any]] = []
-    for exam in PACK_META:
-        packs_meta.append(build_pack_zip(exam, records_by_exam[exam], analytics_by_exam[exam]))
+    for exam in selected_packs:
+        meta = build_pack_zip(exam, records_by_exam[exam], analytics_by_exam.get(exam, []))
+        write_pack_meta(meta)
+        packs_meta.append(meta)
 
-    write_manifest(packs_meta)
+    if args.pack == "all":
+        write_manifest(packs_meta)
 
     # Clean up uncompressed intermediates
     shutil.rmtree(BUILD_DIR, ignore_errors=True)
-    log.info("=== Build complete ===")
+    log.info("=== Build complete (%s) ===", ",".join(selected_packs))
     return 0
 
 
