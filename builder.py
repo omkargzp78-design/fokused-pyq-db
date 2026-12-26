@@ -292,12 +292,14 @@ class ConceptAnalytics:
 # Utilities
 # ---------------------------------------------------------------------------
 
-def make_http_session() -> requests.Session:
+import time
+
+def make_http_session(retries: int = 3, backoff: float = 1.5) -> requests.Session:
     session = requests.Session()
     session.headers.update({"User-Agent": USER_AGENT})
     retry = Retry(
-        total=3,
-        backoff_factor=1.5,
+        total=retries,
+        backoff_factor=backoff,
         status_forcelist=[429, 500, 502, 503, 504],
         allowed_methods=["GET", "HEAD"],
     )
@@ -305,6 +307,10 @@ def make_http_session() -> requests.Session:
     session.mount("https://", adapter)
     session.mount("http://", adapter)
     return session
+
+
+CBSE_REQUEST_TIMEOUT = (10, 18)  # Strict connect/read timeout (<=20s) for cbse.gov.in
+CBSE_STREAM_DEADLINE_SEC = 20.0  # Hard wall-clock cap per PDF/ZIP download
 
 
 def slugify(text: str, max_len: int = 32) -> str:
@@ -569,36 +575,109 @@ def git_shallow_clone(repo_url: str, target_dir: Path) -> bool:
 # Source 1: HostServer001/jee_mains_pyqs_data_base
 # ---------------------------------------------------------------------------
 
-def _iter_objects(obj: Any, path_hint: str = "") -> Iterable[tuple[dict[str, Any], str]]:
-    """Recursively yield question-like dicts from arbitrary JSON/pickle trees."""
+class _LenientStub:
+    """Stub object for unpickling custom Question/Chapter classes without external deps."""
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        self.__dict__["_args"] = args
+        if kwargs:
+            self.__dict__.update(kwargs)
+
+    def __setstate__(self, state: Any) -> None:
+        if isinstance(state, dict):
+            self.__dict__.update(state)
+        elif isinstance(state, tuple) and len(state) == 2 and isinstance(state[0], dict):
+            self.__dict__.update(state[0])
+            if isinstance(state[1], dict):
+                self.__dict__.update(state[1])
+
+
+class _LenientUnpickler(pickle.Unpickler):
+    """Safely unpickles DataBaseChapters caches even when original modules/deps are absent."""
+    def find_class(self, module: str, name: str) -> Any:
+        try:
+            return super().find_class(module, name)
+        except Exception:
+            return type(name, (_LenientStub,), {"__module__": module})
+
+
+def _strip_html_if_needed(text: str) -> str:
+    if "<" in text and ">" in text:
+        soup = BeautifulSoup(text, "lxml")
+        return soup.get_text(" ", strip=True)
+    return text
+
+
+def _iter_objects(obj: Any, path_hint: str = "", depth: int = 0) -> Iterable[tuple[dict[str, Any], str]]:
+    """Recursively yield question-like dicts from arbitrary JSON/pickle/object trees."""
+    if depth > 14:
+        return
     if isinstance(obj, dict):
         keys_lower = {str(k).lower() for k in obj.keys()}
-        q_keys = {"question", "question_text", "text", "content", "prompt", "body", "title"}
-        if keys_lower & q_keys and len(str(next((obj[k] for k in obj if str(k).lower() in q_keys), ""))) >= 12:
-            yield obj, path_hint
-            return
+        q_keys = {
+            "question", "question_text", "question_html", "text", "content",
+            "prompt", "body", "title", "q", "ques", "statement", "description", "html",
+        }
+        matched_key = next((k for k in obj if str(k).lower() in q_keys), None)
+        if matched_key is not None:
+            raw_v = obj[matched_key]
+            if isinstance(raw_v, dict):
+                raw_v = raw_v.get("text") or raw_v.get("en") or raw_v.get("html") or ""
+            if isinstance(raw_v, str) and len(_strip_html_if_needed(raw_v).strip()) >= 12:
+                # Ensure it's not merely a chapter title dict wrapping a list of questions
+                child_lists = any(
+                    isinstance(v, list) and v and isinstance(v[0], (dict, object))
+                    for k, v in obj.items()
+                    if str(k).lower() in {"questions", "pyqs", "items", "data", "problems"}
+                )
+                if not child_lists:
+                    yield obj, path_hint
+                    return
         for k, v in obj.items():
-            yield from _iter_objects(v, f"{path_hint}/{k}")
-    elif isinstance(obj, list):
+            yield from _iter_objects(v, f"{path_hint}/{k}", depth + 1)
+    elif isinstance(obj, (list, tuple, set)):
         for item in obj:
-            yield from _iter_objects(item, path_hint)
+            yield from _iter_objects(item, path_hint, depth + 1)
     elif hasattr(obj, "__dict__"):
-        # Handle custom Chapter / Question Python objects in cache pickles
-        d = {k: v for k, v in vars(obj).items() if not k.startswith("_")}
-        yield from _iter_objects(d, f"{path_hint}/{obj.__class__.__name__}")
+        d = {k: v for k, v in vars(obj).items() if not str(k).startswith("__")}
+        yield from _iter_objects(d, f"{path_hint}/{obj.__class__.__name__}", depth + 1)
+
+
+def _extract_flat_options(lower_map: dict[str, Any]) -> dict[str, str]:
+    """Handle both nested options/choices AND flat keys (option_a..d, opt1..4, a..d)."""
+    opts = parse_options(lower_map.get("options") or lower_map.get("choices") or lower_map.get("opts"))
+    if opts:
+        return opts
+    candidates = [
+        ("A", ("option_a", "opta", "optiona", "option1", "opt1", "option_1", "a", "choice_a")),
+        ("B", ("option_b", "optb", "optionb", "option2", "opt2", "option_2", "b", "choice_b")),
+        ("C", ("option_c", "optc", "optionc", "option3", "opt3", "option_3", "c", "choice_c")),
+        ("D", ("option_d", "optd", "optiond", "option4", "opt4", "option_4", "d", "choice_d")),
+    ]
+    out: dict[str, str] = {}
+    for letter, aliases in candidates:
+        for alias in aliases:
+            val = lower_map.get(alias)
+            if val is not None:
+                s = _strip_html_if_needed(_safe_str(val)).strip()
+                if s:
+                    out[letter] = normalize_latex(s)
+                    break
+    return out if len(out) >= 2 else {}
 
 
 def _record_from_generic_dict(item: dict[str, Any], exam: str, source_tag: str, hint: str) -> QuestionRecord | None:
     lower_map = {str(k).lower(): v for k, v in item.items()}
 
     qtext = ""
-    for key in ("question_text", "question", "content", "prompt", "body", "text"):
+    for key in ("question_text", "question", "question_html", "statement", "content", "prompt", "body", "text", "ques", "q", "description", "html"):
         val = lower_map.get(key)
         if isinstance(val, dict):
-            val = val.get("text") or val.get("en") or ""
-        if isinstance(val, str) and len(val.strip()) >= 10:
-            qtext = normalize_latex(val)
-            break
+            val = val.get("text") or val.get("en") or val.get("html") or ""
+        if isinstance(val, str):
+            cleaned = _strip_html_if_needed(val)
+            if len(cleaned.strip()) >= 10:
+                qtext = normalize_latex(cleaned)
+                break
     if not qtext:
         return None
 
@@ -611,49 +690,68 @@ def _record_from_generic_dict(item: dict[str, Any], exam: str, source_tag: str, 
         lower_map.get("chapter")
         or lower_map.get("chapter_name")
         or lower_map.get("topic")
-        or "General"
+        or (Path(hint).parent.name if "/" in hint else "General")
     )
     year = extract_year(
         lower_map.get("year")
         or lower_map.get("exam_year")
         or lower_map.get("paper")
+        or lower_map.get("shift")
+        or lower_map.get("date")
         or hint,
         fallback=0,
     )
-    opts = parse_options(lower_map.get("options") or lower_map.get("choices"))
+    opts = _extract_flat_options(lower_map)
+    if not opts:
+        stem, inline_opts = _parse_mcq_from_prompt(qtext)
+        if inline_opts:
+            qtext = stem
+            opts = inline_opts
+
     ans_raw = (
         lower_map.get("correct_answer")
         or lower_map.get("correctoption")
         or lower_map.get("correct_option")
         or lower_map.get("answer")
+        or lower_map.get("ans")
+        or lower_map.get("correct")
         or ""
     )
-    if isinstance(ans_raw, (list, dict)):
-        correct_answer = json.dumps(ans_raw, ensure_ascii=False)
-    else:
-        correct_answer = str(ans_raw).strip()
+    correct_answer = _safe_str(ans_raw).strip()
+    correct_opt = _normalize_option_letter(correct_answer)
 
-    qtype = str(lower_map.get("type") or lower_map.get("question_type") or ("MCQ" if opts else "INTEGER")).upper()
+    # All JEE Main/NEET entries default to MCQ with options when available
+    qtype_raw = _safe_str(lower_map.get("type") or lower_map.get("question_type")).upper()
+    qtype = "MCQ" if (opts or exam in {"jee_main", "neet_ug"} and "INT" not in qtype_raw and "NUM" not in qtype_raw) else (qtype_raw or "INTEGER")
     marks_raw = lower_map.get("marks")
     marks = int(marks_raw) if isinstance(marks_raw, (int, float)) and marks_raw > 0 else 4
 
-    qid_raw = lower_map.get("id") or lower_map.get("question_id") or ""
-    qid = stable_id(source_tag, exam, qid_raw, year, qtext[:120])
+    qid_raw = _safe_str(lower_map.get("id") or lower_map.get("question_id"))
+    qid = stable_id(source_tag, exam, qid_raw, year, qtext)
 
     sol_raw = lower_map.get("solution") or lower_map.get("explanation") or ""
     if isinstance(sol_raw, dict):
-        sol_raw = sol_raw.get("text") or sol_raw.get("en") or ""
-    marking_steps = parse_solution_steps(qid, str(sol_raw), marks)
+        sol_raw = sol_raw.get("text") or sol_raw.get("en") or sol_raw.get("html") or ""
+    sol_text = _strip_html_if_needed(_safe_str(sol_raw)).strip()
+    marking_steps = parse_solution_steps(qid, sol_text, marks) if sol_text else []
+
+    subject = normalize_subject(_safe_str(subject_raw), exam)
+    chapter = normalize_chapter(_safe_str(chapter_raw))
+    if chapter == "General":
+        chapter = _infer_chapter_from_text(qtext, subject, "General")
 
     return QuestionRecord(
         id=qid,
         exam=exam,
-        subject=normalize_subject(str(subject_raw), exam),
-        chapter=normalize_chapter(str(chapter_raw)),
+        subject=subject,
+        chapter=chapter,
         question_text=qtext,
         image_url="",
         options_json=json.dumps(opts, ensure_ascii=False) if opts else "",
-        correct_answer=correct_answer,
+        correct_answer=correct_opt or correct_answer,
+        correct_option=correct_opt,
+        explanation=sol_text,
+        answer_key=correct_answer or correct_opt,
         year=year,
         marks=marks,
         qtype=qtype,
@@ -666,14 +764,14 @@ def load_hostserver_jee_main() -> list[QuestionRecord]:
     if not git_shallow_clone("https://github.com/HostServer001/jee_mains_pyqs_data_base.git", repo_dir):
         return []
 
+    all_files = [p for p in sorted(repo_dir.rglob("*")) if ".git" not in p.parts and p.is_file()]
+    log.info("HostServer001 repo scanned: %d total files", len(all_files))
     records: list[QuestionRecord] = []
 
-    # 1. Try structured data files (JSON / JSONL / CSV / SQLite)
-    for file_path in sorted(repo_dir.rglob("*")):
-        if ".git" in file_path.parts or not file_path.is_file():
-            continue
+    # 1. Recursive traversal over ALL structured data files (JSON / JSONL / JS / CSV / TSV / SQLite)
+    for file_path in all_files:
         suffix = file_path.suffix.lower()
-        rel_hint = str(file_path.relative_to(repo_dir))
+        rel_hint = str(file_path.relative_to(repo_dir)).replace("\\", "/")
 
         try:
             if suffix == ".json":
@@ -693,9 +791,10 @@ def load_hostserver_jee_main() -> list[QuestionRecord]:
                             rec = _record_from_generic_dict(item, "jee_main", "hs_jee", h)
                             if rec:
                                 records.append(rec)
-            elif suffix == ".csv":
+            elif suffix in {".csv", ".tsv"}:
+                delim = "\t" if suffix == ".tsv" else ","
                 with file_path.open("r", encoding="utf-8", errors="ignore") as f:
-                    for row in csv.DictReader(f):
+                    for row in csv.DictReader(f, delimiter=delim):
                         rec = _record_from_generic_dict(row, "jee_main", "hs_jee", rel_hint)
                         if rec:
                             records.append(rec)
@@ -715,46 +814,64 @@ def load_hostserver_jee_main() -> list[QuestionRecord]:
         except Exception as exc:
             log.debug("Skipping %s in HostServer001 repo: %s", rel_hint, exc)
 
-    # 2. If structured files yielded nothing, try reading its DataBase/cache module
+    # 2. Lenient pickle cache loader (handles DataBaseChapters / .pkl / extensionless caches without missing-dep failures)
     if not records:
-        sys.path.insert(0, str(repo_dir))
-        try:
-            db_py = repo_dir / "data_base.py"
-            if db_py.exists():
-                spec = importlib.util.spec_from_file_location("hs_data_base", db_py)
-                if spec and spec.loader:
-                    mod = importlib.util.module_from_spec(spec)
-                    spec.loader.exec_module(mod)
-                    if hasattr(mod, "DataBase"):
-                        db_obj = mod.DataBase()
-                        for attr in ("chapters", "questions", "data"):
-                            if hasattr(db_obj, attr):
-                                for item, h in _iter_objects(getattr(db_obj, attr), attr):
-                                    rec = _record_from_generic_dict(item, "jee_main", "hs_jee", h)
-                                    if rec:
-                                        records.append(rec)
-            # Also inspect any pickle cache files if present (excluding embeddings)
-            if not records:
-                for pkl_path in repo_dir.rglob("*"):
-                    if ".git" in pkl_path.parts or not pkl_path.is_file():
-                        continue
-                    if "embed" in pkl_path.name.lower():
-                        continue
-                    if pkl_path.suffix.lower() in {".pkl", ".pickle"} or "databasechapters" in pkl_path.name.lower():
-                        try:
-                            with pkl_path.open("rb") as f:
-                                data = pickle.load(f)
-                            for item, h in _iter_objects(data, pkl_path.name):
+        for pkl_path in all_files:
+            name_low = pkl_path.name.lower()
+            if "embed" in name_low or pkl_path.suffix.lower() in {".py", ".md", ".txt", ".css", ".js", ".png", ".jpg", ".svg", ".toml", ".yml", ".yaml"}:
+                continue
+            if pkl_path.suffix.lower() in {".pkl", ".pickle", ".cache", ".bin", ""} or "database" in name_low or "chapter" in name_low:
+                try:
+                    with pkl_path.open("rb") as f:
+                        data = _LenientUnpickler(f).load()
+                    for item, h in _iter_objects(data, pkl_path.name):
+                        rec = _record_from_generic_dict(item, "jee_main", "hs_jee", h)
+                        if rec:
+                            records.append(rec)
+                except Exception as exc:
+                    log.debug("Lenient unpickle skip %s: %s", pkl_path.name, exc)
+
+    # 3. Package-aware DataBase() fallback (fixes relative imports inside jee_data_base/)
+    if not records:
+        for db_py in repo_dir.rglob("data_base.py"):
+            if ".git" in db_py.parts:
+                continue
+            pkg_dir = db_py.parent
+            parent_dir = str(pkg_dir.parent)
+            pkg_name = pkg_dir.name
+            if parent_dir not in sys.path:
+                sys.path.insert(0, parent_dir)
+            try:
+                mod = importlib.import_module(f"{pkg_name}.data_base")
+                if hasattr(mod, "DataBase"):
+                    db_obj = mod.DataBase()
+                    for attr in ("chapters", "chapters_dict", "questions", "data"):
+                        if hasattr(db_obj, attr):
+                            for item, h in _iter_objects(getattr(db_obj, attr), attr):
                                 rec = _record_from_generic_dict(item, "jee_main", "hs_jee", h)
                                 if rec:
                                     records.append(rec)
-                        except Exception as exc:
-                            log.debug("Pickle skip %s: %s", pkl_path.name, exc)
-        except Exception as exc:
-            log.warning("HostServer001 module/cache loader fallback failed: %s", exc)
-        finally:
-            if str(repo_dir) in sys.path:
-                sys.path.remove(str(repo_dir))
+            except Exception as exc:
+                log.warning("HostServer001 package fallback (%s) failed: %s", pkg_name, exc)
+            finally:
+                if parent_dir in sys.path:
+                    sys.path.remove(parent_dir)
+
+    # 4. Also inspect zipped/compressed archives inside the repo if still empty
+    if not records:
+        for zpath in all_files:
+            if zpath.suffix.lower() == ".zip":
+                try:
+                    with zipfile.ZipFile(zpath, "r") as zf:
+                        for member in zf.namelist():
+                            if member.lower().endswith(".json"):
+                                payload = json.loads(zf.read(member).decode("utf-8", errors="ignore"))
+                                for item, h in _iter_objects(payload, f"{zpath.name}/{member}"):
+                                    rec = _record_from_generic_dict(item, "jee_main", "hs_jee", h)
+                                    if rec:
+                                        records.append(rec)
+                except Exception as exc:
+                    log.debug("ZIP skip %s: %s", zpath.name, exc)
 
     log.info("Source [HostServer001/jee_mains_pyqs_data_base] -> %d JEE Main questions", len(records))
     return records
@@ -1376,12 +1493,13 @@ def load_hf_jee_neet_benchmark() -> list[QuestionRecord]:
 # Source 4 & 5: Official CBSE & NTA PDF download + PyMuPDF extraction
 # ---------------------------------------------------------------------------
 
-def download_pdf(session: requests.Session, url: str, dest: Path) -> Path | None:
+def download_pdf(session: requests.Session, url: str, dest: Path, timeout: tuple[int, int] = CBSE_REQUEST_TIMEOUT) -> Path | None:
     if dest.exists() and dest.stat().st_size > 1024:
         return dest
     dest.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + CBSE_STREAM_DEADLINE_SEC
     try:
-        with session.get(url, timeout=45, stream=True) as resp:
+        with session.get(url, timeout=timeout, stream=True) as resp:
             if resp.status_code != 200:
                 log.debug("HTTP %d for %s", resp.status_code, url)
                 return None
@@ -1390,6 +1508,9 @@ def download_pdf(session: requests.Session, url: str, dest: Path) -> Path | None
                 return None
             with dest.open("wb") as f:
                 for chunk in resp.iter_content(chunk_size=65536):
+                    if time.monotonic() > deadline:
+                        log.info("Timeout guard skipped slow PDF (%s)", url)
+                        raise TimeoutError("PDF download exceeded 20s wall-clock cap")
                     if chunk:
                         f.write(chunk)
         if dest.stat().st_size < 2048:
@@ -1397,7 +1518,7 @@ def download_pdf(session: requests.Session, url: str, dest: Path) -> Path | None
             return None
         return dest
     except Exception as exc:
-        log.debug("PDF download failed (%s): %s", url, exc)
+        log.debug("PDF download failed/skipped (%s): %s", url, exc)
         dest.unlink(missing_ok=True)
         return None
 
@@ -1583,26 +1704,30 @@ def _detect_cbse_exam(text: str) -> str | None:
 
 
 def _download_archive_pdfs(session: requests.Session, url: str, dest_dir: Path) -> list[Path]:
-    """Download a PDF or extract all PDFs inside a CBSE .zip archive."""
+    """Download a PDF or extract all PDFs inside a CBSE .zip archive with strict 20s timeout guard."""
     low = url.lower()
     fname = Path(urlparse(url).path).name or "archive.bin"
     if low.endswith(".pdf"):
-        p = download_pdf(session, url, dest_dir / fname)
+        p = download_pdf(session, url, dest_dir / fname, timeout=CBSE_REQUEST_TIMEOUT)
         return [p] if p else []
     if low.endswith(".zip"):
         zip_path = dest_dir / fname
         if not (zip_path.exists() and zip_path.stat().st_size > 1024):
             dest_dir.mkdir(parents=True, exist_ok=True)
+            deadline = time.monotonic() + CBSE_STREAM_DEADLINE_SEC
             try:
-                with session.get(url, timeout=60, stream=True) as resp:
+                with session.get(url, timeout=CBSE_REQUEST_TIMEOUT, stream=True) as resp:
                     if resp.status_code != 200:
                         return []
                     with zip_path.open("wb") as f:
                         for chunk in resp.iter_content(chunk_size=65536):
+                            if time.monotonic() > deadline:
+                                log.info("Timeout guard skipped slow ZIP (%s)", url)
+                                raise TimeoutError("ZIP download exceeded 20s wall-clock cap")
                             if chunk:
                                 f.write(chunk)
             except Exception as exc:
-                log.debug("ZIP download failed (%s): %s", url, exc)
+                log.debug("ZIP download failed/skipped (%s): %s", url, exc)
                 zip_path.unlink(missing_ok=True)
                 return []
         out_pdfs: list[Path] = []
@@ -1636,7 +1761,7 @@ def _discover_cbse_sqp_pages(session: requests.Session) -> dict[str, list[tuple[
             discovered[exam][url] = yr
 
     try:
-        resp = session.get(CBSE_SQP_INDEX_URL, timeout=30)
+        resp = session.get(CBSE_SQP_INDEX_URL, timeout=CBSE_REQUEST_TIMEOUT)
         if resp.status_code == 200:
             soup = BeautifulSoup(resp.text, "lxml")
             for a_tag in soup.find_all("a", href=True):
@@ -1670,7 +1795,7 @@ def _scrape_cbse_board_archive(session: requests.Session) -> tuple[list[Question
 
     try:
         log.info("Scanning CBSE Board Marking Schemes archive: %s", CBSE_BOARD_MS_URL)
-        resp = session.get(CBSE_BOARD_MS_URL, timeout=30)
+        resp = session.get(CBSE_BOARD_MS_URL, timeout=CBSE_REQUEST_TIMEOUT)
         if resp.status_code == 200:
             soup = BeautifulSoup(resp.text, "lxml")
             for a_tag in soup.find_all("a", href=True):
@@ -1704,7 +1829,7 @@ def _scrape_cbse_board_archive(session: requests.Session) -> tuple[list[Question
     seen_urls: set[str] = set()
     try:
         log.info("Scanning CBSE Board Question Papers archive (Main & Compartment 2015-2026): %s", CBSE_BOARD_QP_URL)
-        resp = session.get(CBSE_BOARD_QP_URL, timeout=30)
+        resp = session.get(CBSE_BOARD_QP_URL, timeout=CBSE_REQUEST_TIMEOUT)
         if resp.status_code == 200:
             soup = BeautifulSoup(resp.text, "lxml")
             for a_tag in soup.find_all("a", href=True):
@@ -1754,8 +1879,10 @@ def _scrape_cbse_board_archive(session: requests.Session) -> tuple[list[Question
 
 
 def scrape_cbse_pdfs(session: requests.Session) -> list[QuestionRecord]:
+    # Dedicated low-retry session with strict 10s connect / 18s read / 20s stream guard
+    cbse_session = make_http_session(retries=1, backoff=0.5)
     all_records: list[QuestionRecord] = []
-    sqp_pages = _discover_cbse_sqp_pages(session)
+    sqp_pages = _discover_cbse_sqp_pages(cbse_session)
 
     for exam, pages in sqp_pages.items():
         downloaded_count = 0
@@ -1763,7 +1890,7 @@ def scrape_cbse_pdfs(session: requests.Session) -> list[QuestionRecord]:
         for year, page_url in pages:
             log.info("Checking CBSE %s SQP index (%s): %s", exam, year or "?", page_url)
             try:
-                resp = session.get(page_url, timeout=30)
+                resp = cbse_session.get(page_url, timeout=CBSE_REQUEST_TIMEOUT)
                 if resp.status_code != 200:
                     log.debug("CBSE page returned HTTP %d: %s", resp.status_code, page_url)
                     continue
@@ -1798,7 +1925,7 @@ def scrape_cbse_pdfs(session: requests.Session) -> list[QuestionRecord]:
 
                 eff_year = year or extract_year(f"{page_url} {sqp_url}", 0)
                 sqp_name = Path(urlparse(sqp_url).path).name or f"{exam}_{subject}_{eff_year}_sqp.pdf"
-                sqp_path = download_pdf(session, sqp_url, PDF_DIR / exam / f"{eff_year}_{sqp_name}")
+                sqp_path = download_pdf(cbse_session, sqp_url, PDF_DIR / exam / f"{eff_year}_{sqp_name}", timeout=CBSE_REQUEST_TIMEOUT)
                 if not sqp_path:
                     continue
                 downloaded_count += 1
@@ -1810,7 +1937,7 @@ def scrape_cbse_pdfs(session: requests.Session) -> list[QuestionRecord]:
                 ms_map: dict[int, list[MarkingStep]] = {}
                 if ms_url:
                     ms_name = Path(urlparse(ms_url).path).name or f"{exam}_{subject}_{eff_year}_ms.pdf"
-                    ms_path = download_pdf(session, ms_url, PDF_DIR / exam / f"{eff_year}_{ms_name}")
+                    ms_path = download_pdf(cbse_session, ms_url, PDF_DIR / exam / f"{eff_year}_{ms_name}", timeout=CBSE_REQUEST_TIMEOUT)
                     if ms_path:
                         _, ms_map = extract_pdf_questions_and_media(
                             ms_path, exam, subject, eff_year, is_marking_scheme=True, paper_kind="SQP"
@@ -1836,7 +1963,7 @@ def scrape_cbse_pdfs(session: requests.Session) -> list[QuestionRecord]:
             downloaded_count,
         )
 
-    board_qs, _ = _scrape_cbse_board_archive(session)
+    board_qs, _ = _scrape_cbse_board_archive(cbse_session)
     all_records.extend(board_qs)
 
     return all_records
