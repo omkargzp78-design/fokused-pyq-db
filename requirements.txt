@@ -1,8 +1,9 @@
 # Pinned dependencies for Python 3.11 (GitHub Actions ubuntu-latest CPU runner)
+# v3.0.0 Clean-Room Build: zero PyMuPDF / OCR / HTML scraping bloat.
 # Note: In CI, torch is installed from https://download.pytorch.org/whl/cpu
 # to avoid downloading large CUDA wheels on CPU-only runners.
 
-# Core ML / semantic clustering
+# Core ML / semantic chapter mapping & near-exact duplicate clustering
 torch==2.6.0
 transformers==4.49.0
 huggingface-hub==0.29.1
@@ -11,18 +12,17 @@ numpy==1.26.4
 scipy==1.15.2
 scikit-learn==1.6.1
 
-# Open datasets & Hugging Face loading
+# Natively clean permissive Hugging Face datasets
 datasets==3.3.2
 pyarrow==19.0.1
 
-# PDF parsing, math extraction, lightweight CPU OCR & WebP diagram compression
-PyMuPDF==1.25.3
+# WebP image compression & barcode filtering
 Pillow==11.2.1
-rapidocr-onnxruntime==1.3.24
-onnxruntime==1.20.1
 
-# HTTP scraping & CLI progress
+# Schema-locked 2-pass Gemini clean-room generator
+google-genai>=1.10.0,<2.0.0
+pydantic>=2.9.0,<3.0.0
+
+# Utilities
 requests==2.32.3
-beautifulsoup4==4.13.3
-lxml==5.3.1
 tqdm==4.67.1

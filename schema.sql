@@ -1,6 +1,6 @@
--- Offline SQLite Schema for Fokused PYQ Databases
+-- Offline SQLite Schema for Fokused PYQ Databases (v3.0.0 Clean-Room Release)
 -- Shared across: cbse_10.db, cbse_12.db, jee_main.db, neet_ug.db
--- Schema Version: 2
+-- Schema Version: 2 (100% backwards-compatible with Fokused app)
 
 PRAGMA journal_mode = DELETE;
 PRAGMA foreign_keys = ON;
@@ -24,7 +24,9 @@ CREATE TABLE IF NOT EXISTS questions (
     concept_name       TEXT,
     concept_cluster_id TEXT,
     repeat_count       INT,
-    years_asked        TEXT
+    years_asked        TEXT,
+    source_type        TEXT DEFAULT 'pyq',
+    difficulty         TEXT DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS marking_schemes (
@@ -57,6 +59,9 @@ CREATE INDEX IF NOT EXISTS idx_questions_cluster
 
 CREATE INDEX IF NOT EXISTS idx_questions_repeat_count
     ON questions (repeat_count DESC);
+
+CREATE INDEX IF NOT EXISTS idx_questions_source_type
+    ON questions (source_type);
 
 CREATE INDEX IF NOT EXISTS idx_marking_schemes_question
     ON marking_schemes (question_id, step_number);

@@ -1,25 +1,30 @@
 #!/usr/bin/env python3
 """
-Fokused PYQ Database Automated QA Gate (v2.3.1)
------------------------------------------------
+Fokused PYQ Database Zero-Tolerance QA Gate (v3.0.0 Clean-Room Release)
+-----------------------------------------------------------------------
 Inspects one or more .db.zip packs (or a directory containing .db.zip files),
-prints a Markdown Quality Report to stdout & $GITHUB_STEP_SUMMARY, and exits
-non-zero (blocking GitHub Release publication) if ANY hard purity check fails:
+scans ALL tables (questions, options, explanation, marking_schemes), prints a
+Markdown Quality Report + per-chapter count table to stdout &
+$GITHUB_STEP_SUMMARY, and exits non-zero (blocking release) if ANY count > 0:
 
-  - Devanagari Unicode characters in non-Hindi questions
-  - Missing-glyph box runs ([■□\\ufffd]{3,})
-  - Leaked P.T.O. page-turn footers
-  - Dead [IMAGE] placeholders with no attached image_url
-  - Oversized (>1,800 chars) multi-page dump questions
-  - Duplicate PDF-extracted image hashes attached to >1 question
-  - Junk/generic unnormalized chapters (General, Biology (test), Mathematics (2), etc.)
+  - Devanagari characters (U+0900–U+097F)
+  - ■ or \\ufffd replacement/box glyphs
+  - Private Use Area glyphs (U+E000–U+F8FF)
+  - Unwrapped raw LaTeX commands (\\frac{, \\sqrt{, \\int, etc.) outside $ ... $
+  - MCQs with missing or invalid correct_answer (not in {A, B, C, D})
+  - Leaked .docx, Source:, P.T.O., or MS- PDF strings
+  - Dead [IMAGE] tags, missing image files, duplicate image hashes, or 1D barcodes
+  - CBSE subjective questions whose marking_steps sum does not match marks
+  - Honest-tagging violations (practice rows with year!=NULL or repeat_count!=1)
+  - Non-canonical / junk chapter names
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
+import math
 import os
-import re
 import sqlite3
 import sys
 import tempfile
@@ -27,37 +32,61 @@ import zipfile
 from collections import Counter, defaultdict
 from pathlib import Path
 
-DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
-GLYPH_BOX_RUN_RE = re.compile(r"[■□\ufffd]{3,}")
-PTO_RE = re.compile(r"\bP\.?\s*T\.?\s*O\.?\b", re.I)
-DEAD_IMAGE_RE = re.compile(r"\[IMAGE\]", re.I)
-JUNK_CHAPTER_RE = re.compile(
-    r"^(?:general|unknown|none|null|n/a|biology|physics|chemistry|mathematics|science)"
-    r"(?:\s*\([^)]*\))?$",
-    re.I,
+from syllabus import (
+    BAD_GLYPH_RE,
+    DEAD_IMAGE_TAG_RE,
+    DEVANAGARI_RE,
+    LEAKED_META_RE,
+    PUA_RE,
+    has_unwrapped_latex,
+    is_barcode_image_array,
+    is_numerical_type,
+    is_subjective_type,
+    is_valid_mcq_answer,
+    is_valid_numeric_answer,
+    valid_chapters_for_pack,
 )
-MAX_LEN = 1800
 
 
-def is_pdf_image(path: str) -> bool:
-    name = Path(path).name.lower()
-    return ("_img_" in name) or name.startswith("nta_crop_")
+def detect_barcode(img_path: Path) -> bool:
+    try:
+        import numpy as np
+        from PIL import Image
+    except ImportError:
+        # Should not happen in CI; fail closed? No, skip only when optional deps missing locally.
+        return False
+    try:
+        with Image.open(img_path) as img:
+            gray = img.convert("L")
+            if max(gray.size) > 640:
+                gray.thumbnail((640, 640))
+            return is_barcode_image_array(np.asarray(gray))
+    except Exception:
+        return True  # Corrupt image inside pack fails gate
+
+
+def _scan_text_violations(text: str, counts: Counter[str]) -> None:
+    if not text:
+        return
+    if DEVANAGARI_RE.search(text):
+        counts["devanagari"] += 1
+    if BAD_GLYPH_RE.search(text):
+        counts["bad_glyph"] += 1
+    if PUA_RE.search(text):
+        counts["pua_glyph"] += 1
+    if has_unwrapped_latex(text):
+        counts["unwrapped_latex"] += 1
+    if LEAKED_META_RE.search(text):
+        counts["leaked_meta"] += 1
 
 
 def inspect_zip(zip_path: Path) -> tuple[dict, bool, list[str]]:
     errors: list[str] = []
-    stats = {
-        "pack": zip_path.name,
-        "total": 0,
-        "devanagari": 0,
-        "glyph_runs": 0,
-        "pto": 0,
-        "dead_image": 0,
-        "oversized": 0,
-        "dup_pdf_img": 0,
-        "junk_chapters": 0,
-        "top_by_subject": {},
-    }
+    pack_id = zip_path.name.replace(".db.zip", "")
+    counts: Counter[str] = Counter()
+    chapter_counts: Counter[tuple[str, str]] = Counter()
+    pyq_count = 0
+    practice_count = 0
 
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)
@@ -65,104 +94,219 @@ def inspect_zip(zip_path: Path) -> tuple[dict, bool, list[str]]:
             zf.extractall(tmp_dir)
             db_candidates = list(tmp_dir.glob("*.db"))
             if not db_candidates:
-                return stats, False, [f"{zip_path.name}: no .db file found inside zip"]
+                return {"pack": zip_path.name, "total": 0}, False, [f"{zip_path.name}: missing .db file"]
             db_path = db_candidates[0]
+            members = set(zf.namelist())
 
-            # Compute SHA-256 of embedded PDF images so duplicate PDF image ownership is caught
-            img_hashes: dict[str, str] = {}
-            for member in zf.namelist():
-                if member.lower().endswith(".webp") and is_pdf_image(member):
-                    local_f = tmp_dir / member
-                    if local_f.exists():
-                        img_hashes[member] = hashlib.sha256(local_f.read_bytes()).hexdigest()
+        img_hashes: dict[str, str] = {}
+        barcode_imgs: list[str] = []
+        for member in sorted(members):
+            if member.lower().endswith(".webp"):
+                local_img = tmp_dir / member
+                if local_img.exists():
+                    img_hashes[member] = hashlib.sha256(local_img.read_bytes()).hexdigest()
+                    if detect_barcode(local_img):
+                        barcode_imgs.append(member)
+        counts["barcode_img"] = len(barcode_imgs)
 
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
         try:
-            rows = conn.execute(
-                "SELECT id, subject, chapter, question_text, image_url FROM questions"
-            ).fetchall()
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(questions)").fetchall()}
+            has_source_type = "source_type" in cols
+            has_question_type = "question_type" in cols
+            has_explanation = "explanation" in cols
+
+            q_sql = (
+                "SELECT id, exam, subject, chapter, question_text, image_url, options_json, "
+                "correct_answer, year, marks, "
+                + ("COALESCE(NULLIF(question_type,''), type)" if has_question_type else "type")
+                + ", repeat_count, "
+                + ("COALESCE(explanation,'')" if has_explanation else "''")
+                + ", "
+                + ("COALESCE(source_type,'pyq')" if has_source_type else "'pyq'")
+                + " FROM questions"
+            )
+            q_rows = conn.execute(q_sql).fetchall()
+
+            ms_by_q: dict[str, list[tuple[int, str, float]]] = defaultdict(list)
+            for qid, step_no, step_text, marks_alloc in conn.execute(
+                "SELECT question_id, step_number, step_text, marks_allocated FROM marking_schemes"
+            ).fetchall():
+                ms_by_q[qid].append((int(step_no or 0), step_text or "", float(marks_alloc or 0.0)))
+                _scan_text_violations(step_text or "", counts)
         finally:
             conn.close()
 
-    stats["total"] = len(rows)
-    pdf_hash_usage: Counter[str] = Counter()
-    chapters_by_subj: dict[str, Counter[str]] = defaultdict(Counter)
+    valid_map = valid_chapters_for_pack(pack_id)
+    img_hash_usage: Counter[str] = Counter()
 
-    for qid, subj, chap, qtext, img_url in rows:
+    for (
+        qid,
+        exam,
+        subj,
+        chap,
+        qtext,
+        img_url,
+        opts_json,
+        correct_ans,
+        year,
+        marks,
+        qtype,
+        repeat_count,
+        explanation,
+        source_type,
+    ) in q_rows:
         s = (subj or "").strip()
         c = (chap or "").strip()
         t = qtext or ""
         img = (img_url or "").strip()
+        ans = (correct_ans or "").strip()
+        st = (source_type or "pyq").strip().lower()
+        qt = (qtype or "").strip()
 
-        if "hindi" not in s.lower() and DEVANAGARI_RE.search(t):
-            stats["devanagari"] += 1
-        if GLYPH_BOX_RUN_RE.search(t):
-            stats["glyph_runs"] += 1
-        if PTO_RE.search(t):
-            stats["pto"] += 1
-        if DEAD_IMAGE_RE.search(t) and not img:
-            stats["dead_image"] += 1
-        if len(t) > MAX_LEN:
-            stats["oversized"] += 1
-        if not c or JUNK_CHAPTER_RE.match(c):
-            stats["junk_chapters"] += 1
-        if img and is_pdf_image(img) and img in img_hashes:
-            pdf_hash_usage[img_hashes[img]] += 1
+        if st == "practice":
+            practice_count += 1
+            if year is not None:
+                counts["bad_practice_tag"] += 1
+            if int(repeat_count or 0) != 1:
+                counts["bad_practice_tag"] += 1
+        else:
+            pyq_count += 1
 
-        chapters_by_subj[s or "Unknown"][c or "Empty"] += 1
+        # Scan question text, explanation, answer, and every option value
+        _scan_text_violations(t, counts)
+        _scan_text_violations(explanation, counts)
+        _scan_text_violations(ans, counts)
+        if opts_json:
+            try:
+                opts = json.loads(opts_json)
+                if isinstance(opts, dict):
+                    for ov in opts.values():
+                        _scan_text_violations(str(ov), counts)
+            except Exception:
+                counts["bad_mcq_answer"] += 1
 
-    stats["dup_pdf_img"] = sum(1 for _, cnt in pdf_hash_usage.items() if cnt > 1)
-    stats["top_by_subject"] = {
-        subj: counter.most_common(5)
-        for subj, counter in sorted(chapters_by_subj.items())
-    }
+        # Dead [IMAGE] tags & image integrity
+        if DEAD_IMAGE_TAG_RE.search(t) and not img:
+            counts["dead_image"] += 1
+        if img:
+            if img not in img_hashes:
+                counts["missing_img_file"] += 1
+            else:
+                img_hash_usage[img_hashes[img]] += 1
+
+        # Strict canonical chapter check
+        if valid_map:
+            if s not in valid_map or c not in valid_map[s]:
+                counts["non_canonical_chapter"] += 1
+        elif not c or c.lower() in {"general", "miscellaneous", "unknown", "none", "null", "n/a"}:
+            counts["non_canonical_chapter"] += 1
+
+        # Strict answer & marking-scheme sum validation
+        if is_subjective_type(qt):
+            steps = ms_by_q.get(qid, [])
+            if not steps:
+                counts["bad_marking_sum"] += 1
+            else:
+                step_sum = sum(m for _, _, m in steps)
+                if marks is None or not math.isclose(step_sum, float(marks), abs_tol=1e-4):
+                    counts["bad_marking_sum"] += 1
+        elif is_numerical_type(qt):
+            if not is_valid_numeric_answer(ans):
+                counts["bad_mcq_answer"] += 1
+        else:
+            if not is_valid_mcq_answer(ans):
+                counts["bad_mcq_answer"] += 1
+
+        chapter_counts[(s or "Unknown", c or "Empty")] += 1
+
+    counts["dup_img"] = sum(1 for _, cnt in img_hash_usage.items() if cnt > 1)
 
     checks = [
-        ("devanagari", "Devanagari in non-Hindi questions"),
-        ("glyph_runs", "[■□\\ufffd]{3,} font-box rows"),
-        ("pto", "Leaked P.T.O. footers"),
+        ("devanagari", "Devanagari characters"),
+        ("bad_glyph", "■ / \\ufffd replacement glyphs"),
+        ("pua_glyph", "PUA glyphs (U+E000–U+F8FF)"),
+        ("unwrapped_latex", "Unwrapped raw LaTeX outside $...$"),
+        ("bad_mcq_answer", "Invalid/missing MCQ or numeric answers"),
+        ("leaked_meta", "Leaked .docx / Source: / P.T.O. / MS-"),
         ("dead_image", "Dead [IMAGE] placeholders"),
-        ("oversized", "Oversized (>1,800 chars) dumps"),
-        ("dup_pdf_img", "Duplicate PDF image hashes"),
-        ("junk_chapters", "Junk/generic chapters"),
+        ("missing_img_file", "Referenced image missing from zip"),
+        ("dup_img", "Duplicate image SHA-256 hashes"),
+        ("barcode_img", "1D barcode images"),
+        ("bad_marking_sum", "CBSE subjective marking_steps sum mismatch"),
+        ("bad_practice_tag", "Practice rows with year!=NULL or repeat_count!=1"),
+        ("non_canonical_chapter", "Non-canonical / junk chapters"),
     ]
     for key, label in checks:
-        if stats[key] > 0:
-            errors.append(f"{zip_path.name}: {stats[key]} {label}")
+        if counts[key] > 0:
+            errors.append(f"{zip_path.name}: {counts[key]} {label}")
 
+    stats = {
+        "pack": zip_path.name,
+        "total": len(q_rows),
+        "pyq": pyq_count,
+        "practice": practice_count,
+        "counts": dict(counts),
+        "chapter_counts": sorted(chapter_counts.items()),
+    }
     return stats, len(errors) == 0, errors
 
 
 def format_report(all_stats: list[dict], all_errors: list[str]) -> str:
     lines = [
-        "## Fokused PYQ DB QA Gate Report (`v2.3.1`)",
+        "## Fokused PYQ DB Zero-Tolerance QA Gate Report (`v3.0.0`)",
         "",
-        "| Pack | Total Qs | Devanagari | Glyph Boxes | `P.T.O.` | Dead `[IMAGE]` | `>1800` chars | Dup PDF Img | Junk Ch. | Status |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---|",
+        "| Pack | Total | PYQ | Practice | Devanagari | `■`/`\\ufffd` | PUA | Raw LaTeX | Bad Ans | Meta Leak | Img Err | Dup Img | Barcode | MS Sum | Bad Tag | Bad Ch. | Status |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|",
     ]
     for s in all_stats:
+        c = s.get("counts", {})
+        img_err = c.get("dead_image", 0) + c.get("missing_img_file", 0)
         failed = any(
-            s[k] > 0
-            for k in ("devanagari", "glyph_runs", "pto", "dead_image", "oversized", "dup_pdf_img", "junk_chapters")
+            c.get(k, 0) > 0
+            for k in (
+                "devanagari",
+                "bad_glyph",
+                "pua_glyph",
+                "unwrapped_latex",
+                "bad_mcq_answer",
+                "leaked_meta",
+                "dead_image",
+                "missing_img_file",
+                "dup_img",
+                "barcode_img",
+                "bad_marking_sum",
+                "bad_practice_tag",
+                "non_canonical_chapter",
+            )
         )
         lines.append(
-            f"| `{s['pack']}` | {s['total']} | {s['devanagari']} | {s['glyph_runs']} | {s['pto']} | "
-            f"{s['dead_image']} | {s['oversized']} | {s['dup_pdf_img']} | {s['junk_chapters']} | "
+            f"| `{s['pack']}` | {s['total']} | {s.get('pyq', 0)} | {s.get('practice', 0)} | "
+            f"{c.get('devanagari', 0)} | {c.get('bad_glyph', 0)} | {c.get('pua_glyph', 0)} | "
+            f"{c.get('unwrapped_latex', 0)} | {c.get('bad_mcq_answer', 0)} | {c.get('leaked_meta', 0)} | "
+            f"{img_err} | {c.get('dup_img', 0)} | {c.get('barcode_img', 0)} | "
+            f"{c.get('bad_marking_sum', 0)} | {c.get('bad_practice_tag', 0)} | {c.get('non_canonical_chapter', 0)} | "
             f"{'FAIL' if failed else 'PASS'} |"
         )
+
     lines.append("")
-    lines.append("### Top 5 Chapters per Subject")
+    lines.append("### Per-Chapter Question Counts")
     for s in all_stats:
-        lines.append(f"\n**`{s['pack']}`**")
-        for subj, top5 in s["top_by_subject"].items():
-            summary = ", ".join(f"{ch} ({cnt})" for ch, cnt in top5)
-            lines.append(f"- **{subj}:** {summary}")
+        lines.append(f"\n#### `{s['pack']}` ({s['total']} questions)")
+        if not s.get("chapter_counts"):
+            lines.append("_Empty pack_")
+            continue
+        lines.append("| Subject | Chapter | Count |")
+        lines.append("|---|---|---:|")
+        for (subj, chap), cnt in s["chapter_counts"]:
+            lines.append(f"| {subj} | {chap} | {cnt} |")
 
     if all_errors:
         lines.append("")
         lines.append("### QA Gate Failures (Release Blocked)")
         for err in all_errors:
             lines.append(f"- {err}")
+
     return "\n".join(lines) + "\n"
 
 

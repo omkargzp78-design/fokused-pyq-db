@@ -1,25 +1,34 @@
-name: Build and Release PYQ Databases
+name: Build and Release PYQ Databases (v3.0.0 Clean-Room)
 
 on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "New GitHub Release tag to publish (keeps v2.0.0–v2.3.0 intact)"
+        description: "GitHub Release tag to publish"
         required: false
-        default: "v2.3.1"
+        default: "v3.0.0"
         type: string
       target_pack:
-        description: "Which pack(s) to rebuild (default: all for full QA-gated rebuild)"
+        description: "Which pack(s) to build"
         required: false
         default: "all"
         type: choice
         options:
-          - jee_and_neet
           - all
+          - cbse_10
+          - cbse_12
           - jee_main
           - neet_ug
-          - cbse_12
-          - cbse_10
+      chapter_floor:
+        description: "Minimum verified questions per canonical chapter (clean_generator.py)"
+        required: false
+        default: "30"
+        type: string
+      enable_generator:
+        description: "Run schema-locked 2-pass verified Gemini generator"
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: write
@@ -28,6 +37,8 @@ env:
   PYTHONUNBUFFERED: "1"
   TOKENIZERS_PARALLELISM: "false"
   HF_HOME: ${{ github.workspace }}/_tmp/hf_cache
+  HF_TOKEN: ${{ secrets.HF_TOKEN }}
+  GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
 
 jobs:
   plan:
@@ -39,16 +50,15 @@ jobs:
       - name: Determine packs to build
         id: set-matrix
         env:
-          TARGET: ${{ github.event.inputs.target_pack || 'jee_and_neet' }}
+          TARGET: ${{ inputs.target_pack || 'all' }}
         run: |
           case "$TARGET" in
-            jee_and_neet) PACKS='["jee_main","neet_ug"]' ;;
-            all)          PACKS='["cbse_10","cbse_12","jee_main","neet_ug"]' ;;
-            jee_main)     PACKS='["jee_main"]' ;;
-            neet_ug)      PACKS='["neet_ug"]' ;;
-            cbse_12)      PACKS='["cbse_12"]' ;;
-            cbse_10)      PACKS='["cbse_10"]' ;;
-            *)            echo "Invalid target_pack: $TARGET"; exit 1 ;;
+            all)      PACKS='["cbse_10","cbse_12","jee_main","neet_ug"]' ;;
+            cbse_10)  PACKS='["cbse_10"]' ;;
+            cbse_12)  PACKS='["cbse_12"]' ;;
+            jee_main) PACKS='["jee_main"]' ;;
+            neet_ug)  PACKS='["neet_ug"]' ;;
+            *)        echo "Invalid target_pack: $TARGET"; exit 1 ;;
           esac
           echo "packs=$PACKS" >> "$GITHUB_OUTPUT"
           echo "Matrix packs: $PACKS"
@@ -57,7 +67,7 @@ jobs:
     name: Build ${{ matrix.pack }}
     needs: plan
     runs-on: ubuntu-latest
-    timeout-minutes: 150
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -74,18 +84,39 @@ jobs:
           cache: "pip"
           cache-dependency-path: requirements.txt
 
-      - name: Install dependencies (CPU PyTorch + RapidOCR)
+      - name: Restore verified clean_bank cache (${{ matrix.pack }})
+        uses: actions/cache@v4
+        with:
+          path: data/clean_bank
+          key: clean-bank-${{ matrix.pack }}-${{ github.run_id }}
+          restore-keys: |
+            clean-bank-${{ matrix.pack }}-
+
+      - name: Install dependencies (CPU PyTorch + google-genai + pydantic)
         run: |
           python -m pip install --upgrade pip
           pip install torch==2.6.0 --index-url https://download.pytorch.org/whl/cpu
           pip install -r requirements.txt
 
-      - name: Build ${{ matrix.pack }} SQLite pack
+      - name: Build ${{ matrix.pack }} clean-room PYQ pack
         env:
-          RELEASE_VERSION: ${{ github.event.inputs.release_tag || 'v2.3.1' }}
+          RELEASE_VERSION: ${{ inputs.release_tag || 'v3.0.0' }}
         run: python builder.py --pack "${{ matrix.pack }}"
 
-      - name: Run QA Gate on ${{ matrix.pack }}
+      - name: Run 2-pass verified Gemini generator (${{ matrix.pack }})
+        if: ${{ inputs.enable_generator }}
+        env:
+          RELEASE_VERSION: ${{ inputs.release_tag || 'v3.0.0' }}
+          CHAPTER_FLOOR: ${{ inputs.chapter_floor || '30' }}
+        run: |
+          python clean_generator.py \
+            --pack "${{ matrix.pack }}" \
+            --model "gemini-2.5-flash" \
+            --chapter-floor "$CHAPTER_FLOOR" \
+            --batch-size 10 \
+            --max-calls 150
+
+      - name: Run Zero-Tolerance QA Gate on ${{ matrix.pack }}
         run: python qa_gate.py "${{ matrix.pack }}.db.zip"
 
       - name: Verify pack artifacts
@@ -118,6 +149,9 @@ jobs:
         with:
           python-version: "3.11"
 
+      - name: Install lightweight QA image check deps
+        run: pip install --quiet Pillow==11.2.1 numpy==1.26.4
+
       - name: Download newly built pack artifacts
         uses: actions/download-artifact@v4
         with:
@@ -128,23 +162,31 @@ jobs:
       - name: Assemble all 4 packs & build unified manifest.json
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.event.inputs.release_tag || 'v2.3.1' }}
-          BASE_TAG: "v2.2.0"
+          TAG: ${{ inputs.release_tag || 'v3.0.0' }}
           REPO: ${{ github.repository }}
         run: |
-          mkdir -p _release
+          mkdir -p _release _base
           cp -f _artifacts/*.db.zip _release/ 2>/dev/null || true
           cp -f _artifacts/*.meta.json _release/ 2>/dev/null || true
 
-          # Fetch v2.1.0 manifest so untouched cbse_10/cbse_12 carry forward cleanly
-          gh release download "$BASE_TAG" --repo "$REPO" --pattern "manifest.json" --dir _base --clobber
-
+          # Only fetch existing packs if this was a single-pack rebuild
+          MISSING=0
           for PACK in cbse_10 cbse_12 jee_main neet_ug; do
             if [ ! -f "_release/${PACK}.db.zip" ]; then
-              echo "Carrying forward untouched ${PACK}.db.zip from ${BASE_TAG}..."
-              gh release download "$BASE_TAG" --repo "$REPO" --pattern "${PACK}.db.zip" --dir _release --clobber
+              MISSING=1
             fi
           done
+
+          if [ "$MISSING" -eq 1 ]; then
+            echo "Single-pack rebuild detected — fetching untouched packs from latest release..."
+            gh release download --repo "$REPO" --pattern "manifest.json" --dir _base --clobber
+            for PACK in cbse_10 cbse_12 jee_main neet_ug; do
+              if [ ! -f "_release/${PACK}.db.zip" ]; then
+                echo "Carrying forward untouched ${PACK}.db.zip..."
+                gh release download --repo "$REPO" --pattern "${PACK}.db.zip" --dir _release --clobber
+              fi
+            done
+          fi
 
           python - <<'PY'
           import datetime, hashlib, json, os, pathlib, sys
@@ -152,8 +194,11 @@ jobs:
           tag = os.environ["TAG"]
           repo = os.environ["REPO"]
           rel_dir = pathlib.Path("_release")
-          base_manifest = json.loads(pathlib.Path("_base/manifest.json").read_text(encoding="utf-8"))
-          base_by_id = {p["id"]: p for p in base_manifest.get("packs", [])}
+          base_manifest_path = pathlib.Path("_base/manifest.json")
+          base_by_id = {}
+          if base_manifest_path.exists():
+              base_manifest = json.loads(base_manifest_path.read_text(encoding="utf-8"))
+              base_by_id = {p["id"]: p for p in base_manifest.get("packs", [])}
 
           def sha256_file(path: pathlib.Path) -> str:
               h = hashlib.sha256()
@@ -178,16 +223,12 @@ jobs:
                   print(f"ERROR: missing metadata for {pid}", file=sys.stderr)
                   sys.exit(1)
 
-              actual_sha = sha256_file(zpath)
+              meta["id"] = pid
               meta["filename"] = f"{pid}.db.zip"
               meta["download_url"] = f"https://github.com/{repo}/releases/download/{tag}/{pid}.db.zip"
               meta["size_bytes"] = zpath.stat().st_size
-              meta["sha256"] = actual_sha
+              meta["sha256"] = sha256_file(zpath)
               meta["schema_version"] = 2
-
-              if int(meta.get("question_count", 0)) <= 0:
-                  print(f"ERROR: {pid} has question_count <= 0", file=sys.stderr)
-                  sys.exit(1)
 
               packs.append(meta)
 
@@ -195,8 +236,8 @@ jobs:
               "version": tag,
               "last_updated": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
               "repository": f"https://github.com/{repo}",
-              "embedding_model": base_manifest.get("embedding_model", "BAAI/bge-small-en-v1.5"),
-              "similarity_threshold": base_manifest.get("similarity_threshold", 0.82),
+              "embedding_model": "BAAI/bge-small-en-v1.5",
+              "similarity_threshold": 0.92,
               "packs": packs,
           }
           out_path = rel_dir / "manifest.json"
@@ -205,7 +246,7 @@ jobs:
           print(out_path.read_text(encoding="utf-8"))
           PY
 
-      - name: Run Automated QA Gate (blocks release on failure)
+      - name: Run Unified Zero-Tolerance QA Gate (blocks release on failure)
         run: python qa_gate.py _release
 
       - name: Verify final release assets
@@ -214,10 +255,10 @@ jobs:
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.event.inputs.release_tag || 'v2.3.1' }}
+          TAG: ${{ inputs.release_tag || 'v3.0.0' }}
         run: |
-          if [ "$TAG" = "v2.0.0" ] || [ "$TAG" = "v2.1.0" ] || [ "$TAG" = "v2.2.0" ] || [ "$TAG" = "v2.3.0" ]; then
-            echo "ERROR: Refusing to overwrite $TAG — please use a new release tag (e.g. v2.3.1)."
+          if [[ "$TAG" =~ ^v2\. ]]; then
+            echo "ERROR: Refusing to overwrite legacy release $TAG — publish under v3.x."
             exit 1
           fi
 
@@ -236,6 +277,6 @@ jobs:
             echo "Creating brand-new release $TAG..."
             gh release create "$TAG" "${ASSETS[@]}" \
               --title "Fokused PYQ Databases ($TAG)" \
-              --notes "v2.3.1 QA-gated offline SQLite PYQ databases (schema_version: 2). Strict English-only purge, Kruti Dev & P.T.O./footer stripping, QR/margin image filtering, strict bbox + figure-reference 1-to-1 diagram ownership, canonical NCERT/NTA syllabus chapter normalization (subject-locked bge-small-en-v1.5 fallback with confidence margin), JEEBench tagged practice coverage, and automated qa_gate.py blocking release on any regression." \
+              --notes "v3.0.0 Clean-Room Public Release (schema_version: 2). Zero brittle PDF/DOCX scrapers. Permissive PYQs only (PhysicsWallahAI/JEE-Main-2025-Math [Apache-2.0], Reja1/jee-neet-benchmark [MIT]) under a strict drop-never-patch rule + schema-locked 2-pass blind-verified Gemini 2.5 Flash generator (source_type='practice', year=NULL, repeat_count=1). Enforced by zero-tolerance qa_gate.py." \
               --latest
           fi

@@ -10,16 +10,23 @@ __pycache__/
 venv/
 env/
 
-# Generated SQLite databases, archives & manifest
+# Generated SQLite databases, archives, metadata & manifest
 *.db
 *.db-wal
 *.db-shm
 *.db-journal
 *.zip
+*.meta.json
 manifest.json
+
+# Persistent generator cache (restored/saved via GitHub Actions cache)
+data/clean_bank/
 
 # Temporary download, extraction & ML cache directories
 _tmp/
+_artifacts/
+_release/
+_base/
 tmp/
 downloads/
 raw_data/
